@@ -1,4 +1,4 @@
--- ROPE / Violence District. Default keys: F1 menu, F2 keyboard cursor, End unload.
+-- R0PE / Violence District. Default keys: F1 menu, F2 keyboard cursor, End unload.
 -- Gameplay adapted from tester945/KdmFTiAR, MViolenceDistrict.lua
 local function startDistrict(window)
 -- Keep settings in one register in the Matcha VM.
