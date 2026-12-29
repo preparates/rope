@@ -120,8 +120,8 @@ local parryCircleSegments = 80
 
 local runId = tick()
 _G.MatchaVDRunId = runId
-if _G.MatchaVDConnection then _G.MatchaVDConnection:Disconnect() end
-if _G.MatchaVDBlindRestore then _G.MatchaVDBlindRestore() end
+if _G.MatchaVDConnection then pcall(function() _G.MatchaVDConnection:Disconnect() end) end
+if _G.MatchaVDBlindRestore then pcall(_G.MatchaVDBlindRestore) _G.MatchaVDBlindRestore=nil end
 if _G.ROPERestoreLens then pcall(_G.ROPERestoreLens) _G.ROPERestoreLens=nil end
 for _, object in _G.MatchaVDDrawings or {} do
     pcall(function()
@@ -148,6 +148,25 @@ guard.Addresses = {
     RunService = RunService.Address,
     LocalPlayer = Players.LocalPlayer and Players.LocalPlayer.Address,
 }
+
+-- Keep transient service outages from leaving a frozen overlay on screen.
+function guard.SuspendOverlay()
+    if guard.Hidden then return end
+    guard.Hidden={}
+    for _,object in ipairs(allDrawings) do
+        pcall(function()
+            if object.Visible then
+                object.Visible=false
+                guard.Hidden[#guard.Hidden+1]=object
+            end
+        end)
+    end
+end
+function guard.ResumeOverlay()
+    if not guard.Hidden then return end
+    for _,object in ipairs(guard.Hidden) do pcall(function() object.Visible=true end) end
+    guard.Hidden=nil
+end
 
 function guard.SameServer()
     local ok, jobId = pcall(function() return game.JobId end)
@@ -269,6 +288,7 @@ task.spawn(function()
             end
             if problem and not guard.Paused then
                 guard.Paused = true
+                guard.SuspendOverlay()
                 if guard.StopPallet then pcall(guard.StopPallet) end
                 if guard.StopCrouch then pcall(guard.StopCrouch) end
                 print("[ROPE] Waiting: "..tostring(problem))
@@ -558,7 +578,7 @@ local function UpdateGenerators(now)
             local progress = tonumber(ReadAttribute(entry.Model, "RepairProgress"))
             if not progress or (entry.LastPollAt and now-entry.LastPollAt > options.progressStateTime) then
                 entry.Samples, entry.EtaEnd, entry.RepairRate, entry.Progress = nil, nil, nil, nil
-                entry.State, entry.RisingUntil, entry.FallingUntil = nil, 0, 0
+                entry.State, entry.RisingUntil, entry.FallingUntil, entry.AlertUntil = nil, 0, 0, nil
             end
             if progress then
                 local regressing = ReadAttribute(entry.Model, "Regressing")
@@ -568,6 +588,14 @@ local function UpdateGenerators(now)
                 local dt = entry.LastPollAt and (now - entry.LastPollAt) or 0
                 entry.LastPollAt = now
                 local last = entry.Progress
+                -- An explicit regression flag can precede the first percentage drop.
+                local falling=regressing==true or regressing=="true" or regressing==1
+                local dropping=last and progress<last-.01
+                if progress>0 and progress<100 and (dropping or (falling and (not last or progress<=last+.01))) then
+                    entry.AlertUntil=now+options.progressStateTime
+                elseif regressing~=nil or not last or progress<=0 or progress>=100 or progress>last+.01 then
+                    entry.AlertUntil=nil
+                end
                 if last and progress > last + .01 then
                     entry.RisingUntil = now + options.progressStateTime
                     local samples = entry.Samples or {}
@@ -797,42 +825,51 @@ do
 end
 
 local function UpdateCamera(now)
-    local camera = workspace.CurrentCamera
-    if not camera then
-        frame.NextLens=0
-        frame.Ready = false
-        return
-    end
+    local camera=workspace.CurrentCamera
+    if not camera then frame.NextLens=0 return end
     guard.Try("FovChange",guard.ApplyLens,camera,now)
-    local cframe = camera.CFrame
-    local position, look, right, up = cframe.Position, cframe.LookVector, cframe.RightVector, cframe.UpVector
-    local px, py, pz = position.X, position.Y, position.Z
-    if px ~= px or py ~= py or pz ~= pz or math.abs(px) > 1e6 or math.abs(py) > 1e6 or math.abs(pz) > 1e6 or math.abs(look.Magnitude - 1) > .01 then
-        frame.Ready = false
-        return
+    local cf=camera.CFrame
+    if not cf then return end
+    local p,l,r,u=cf.Position,cf.LookVector,cf.RightVector,cf.UpVector
+    local fov=camera.FieldOfView
+    if not (p and l and r and u and fov and fov>1 and fov<179
+        and math.abs(p.X)<1e6 and math.abs(p.Y)<1e6 and math.abs(p.Z)<1e6) then return end
+    -- During a turn the three axes can be sampled at slightly different
+    -- angles. Keep the current look direction and remove the skew.
+    local lx,ly,lz=l.X,l.Y,l.Z
+    local rx,ry,rz=r.X,r.Y,r.Z
+    local ux,uy,uz=u.X,u.Y,u.Z
+    local len=math.sqrt(lx*lx+ly*ly+lz*lz)
+    if not (len>.5 and len<1.5) then return end
+    lx,ly,lz=lx/len,ly/len,lz/len
+    local drift=rx*lx+ry*ly+rz*lz
+    rx,ry,rz=rx-drift*lx,ry-drift*ly,rz-drift*lz
+    len=math.sqrt(rx*rx+ry*ry+rz*rz)
+    if not (len>.25 and len<1.5) then return end
+    rx,ry,rz=rx/len,ry/len,rz/len
+    local x,y,z=ly*rz-lz*ry,lz*rx-lx*rz,lx*ry-ly*rx
+    local direction=x*ux+y*uy+z*uz
+    if not (math.abs(direction)>.25 and math.abs(direction)<1.5) then return end
+    if direction<0 then x,y,z=-x,-y,-z end
+    local w,h=frame.HalfWidth,frame.HalfHeight
+    local resize=not frame.NextLens or now>=frame.NextLens or frame.ViewMap~=world.MapAddress
+    if resize then
+        local size=camera.ViewportSize
+        if not size then return end
+        w,h=size.X*.5,size.Y*.5
     end
-    frame.PX, frame.PY, frame.PZ = position.X, position.Y, position.Z
-    frame.LX, frame.LY, frame.LZ = look.X, look.Y, look.Z
-    frame.RX, frame.RY, frame.RZ = right.X, right.Y, right.Z
-    frame.UX, frame.UY, frame.UZ = up.X, up.Y, up.Z
-    if not frame.NextLens or now >= frame.NextLens then
-        frame.NextLens = now + .25
-        local viewport = camera.ViewportSize
-        frame.HalfWidth, frame.HalfHeight = viewport.X / 2, viewport.Y / 2
-    end
-    -- Sample zoom with the view transform so all vertices use the same lens.
-    local fov = camera.FieldOfView
-    if fov and fov > 1 and fov < 179 then
-        if frame.Fov~=fov or frame.LensHeight~=frame.HalfHeight then
-            frame.Fov,frame.LensHeight=fov,frame.HalfHeight
-            frame.Focal=frame.HalfHeight/math.tan(math.rad(fov)/2)
-        end
-    else
-        frame.Ready=false
-        return
-    end
-    local focal = frame.Focal
-    frame.Ready = focal ~= nil and focal == focal and focal > 0 and focal < 1e5 and frame.HalfWidth >= 1 and frame.HalfHeight >= 1
+    if not (w and h and w>=1 and h>=1 and w<1e5 and h<1e5) then return end
+    local focal=frame.Focal
+    if frame.Fov~=fov or h~=frame.HalfHeight then focal=h/math.tan(math.rad(fov)*.5) end
+    if not (focal and focal>0 and focal<1e5) then return end
+    -- Publish the entire projection together, never a mix of two frames.
+    frame.PX,frame.PY,frame.PZ=p.X,p.Y,p.Z
+    frame.LX,frame.LY,frame.LZ=lx,ly,lz
+    frame.RX,frame.RY,frame.RZ=rx,ry,rz
+    frame.UX,frame.UY,frame.UZ=x,y,z
+    frame.HalfWidth,frame.HalfHeight,frame.Fov,frame.Focal=w,h,fov,focal
+    if resize then frame.NextLens=now+.12 end
+    frame.ViewMap,frame.ViewTime,frame.Ready=world.MapAddress,now,true
 end
 
 local lines = {}
@@ -852,8 +889,11 @@ end
 
 local function DrawLine(x1, y1, x2, y2, color, width, opacity, layer)
     usedLines += 1
+    if usedLines>#lines then
+        wantedLines=usedLines+11
+        GrowLines()
+    end
     local entry = lines[usedLines]
-    if not entry then return end
     width,opacity,layer=width or options.outlineThickness,opacity or 1,layer or 0
     if entry.Width~=width then entry.Object.Thickness=width entry.Width=width end
     if entry.Alpha~=opacity then entry.Object.Transparency=opacity entry.Alpha=opacity end
@@ -935,8 +975,11 @@ end
 
 local function DrawTriangle(x1, y1, x2, y2, x3, y3, color, opacity)
     usedTriangles += 1
+    if usedTriangles>#triangles then
+        wantedTriangles=usedTriangles+5
+        GrowTriangles()
+    end
     local entry = triangles[usedTriangles]
-    if not entry then return end
     local alpha=opacity or options.fillOpacity
     if entry.Alpha~=alpha then entry.Object.Transparency=alpha entry.Alpha=alpha end
     if entry.X1 ~= x1 or entry.Y1 ~= y1 then
@@ -1014,7 +1057,8 @@ do
             fit=math.min(fit,d/math.sqrt((dy*w)^2+(dx*h)^2))
         end
         w,h=w*fit,h*fit
-        if w<1 or h<1 then return end
+        local fade=math.clamp((math.min(w,h)-1)/2,0,1)
+        if fade<=0 then return end
         esp.Lit+=1
         local obj=lights[esp.Lit]
         if not obj then
@@ -1027,7 +1071,7 @@ do
         end
         obj.Position=Vector2.new(x-w,y-h)
         obj.Size=Vector2.new(w*2,h*2)
-        obj.Transparency=opacity*math.min(1,fit*2)
+        obj.Transparency=opacity*math.min(1,fit*2)*fade
         obj.Color=tint
         obj.Visible=true
     end
@@ -1068,7 +1112,7 @@ function options.ESP.InRange(x,y,z)
     return (x-frame.PX)^2+(y-frame.PY)^2+(z-frame.PZ)^2<=options.highlightDistance^2
 end
 
-local function Highlight(pose, color, anyDistance, kind)
+local function Highlight(pose, color, anyDistance, kind, capture, alert)
     if not anyDistance and not options.ESP.InRange(pose.CX,pose.CY,pose.CZ) then return end
     local marked=kind and options.Modern and options.Icons[kind]
     local raised=marked and (kind=="Trap" or kind=="Gift" or kind=="Window")
@@ -1081,8 +1125,8 @@ local function Highlight(pose, color, anyDistance, kind)
                 frame.HalfHeight-(dx*frame.UX+dy*frame.UY+dz*frame.UZ)*scale,nil,options.ESP.BadgeScale(dx,dy,dz))
         end
     end
-    local iconsOnly=not options.bHighlightFill and not options.bHighlightOutline
-    if iconsOnly and not raised then return end
+    local iconsOnly=not capture and not options.bHighlightFill and not options.bHighlightOutline
+    if iconsOnly and not raised and not alert then return end
     local px, py, pz = frame.PX, frame.PY, frame.PZ
     local lx, ly, lz = frame.LX, frame.LY, frame.LZ
     local rx, ry, rz = frame.RX, frame.RY, frame.RZ
@@ -1128,6 +1172,25 @@ local function Highlight(pose, color, anyDistance, kind)
         end
     end
     if points < 3 then return end
+    -- Hold the complete hull for subpixel noise only. Never chase the
+    -- camera with interpolation or pin individual vertices independently.
+    if not capture and not behind and (kind or pose.StaticGen) then
+        local last=pose.ScreenHull
+        local steady=last~=nil
+        if steady then
+            for i=1,8 do
+                if math.abs(screenX[i]-last[i])>.18 or math.abs(screenY[i]-last[i+8])>.18 then
+                    steady=false break
+                end
+            end
+        end
+        if steady then
+            for i=1,8 do screenX[i],screenY[i]=last[i],last[i+8] end
+        else
+            if not last then last=table.create(16) pose.ScreenHull=last end
+            for i=1,8 do last[i],last[i+8]=screenX[i],screenY[i] end
+        end
+    end
     local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
     for i = 1, points do
         local sx, sy = screenX[i], screenY[i]
@@ -1138,6 +1201,15 @@ local function Highlight(pose, color, anyDistance, kind)
         order[i] = i
     end
     if maxX < 0 or maxY < 0 or minX > halfWidth * 2 or minY > halfHeight * 2 then return end
+    if alert and not behind then
+        local s=options.ESP.BadgeScale(ox,oy,oz)
+        local y=minY-6-11*s
+        local depth=ox*lx+oy*ly+oz*lz
+        if depth>near and y>=11*s then
+            local x=halfWidth+(ox*rx+oy*ry+oz*rz)*focal/depth
+            options.ESP.Mark("Alert",x,y,nil,s)
+        end
+    end
     if raised then
         -- Preserve the six-pixel gap at every scale.
         local s=options.ESP.BadgeScale(ox,oy,oz)
@@ -1180,6 +1252,7 @@ local function Highlight(pose, color, anyDistance, kind)
     end
     count -= 1
     if count < 3 then return end
+    if capture then capture(count,minX,minY,maxX,maxY) return end
     local esp=options.ESP
     -- Anchor each wave to the map so camera movement cannot restart it.
     local phase,opacity
@@ -1190,7 +1263,7 @@ local function Highlight(pose, color, anyDistance, kind)
     end
     if options.bHighlightFill then
         if options.Modern and esp.Mode~="Classic" then
-            opacity=.32+.038*math.sin(phase)
+            opacity=.32
             color=esp.Silver
             esp.Gradient(count,minX,minY,maxX,maxY,phase,pose)
         end
@@ -1206,17 +1279,7 @@ local function Highlight(pose, color, anyDistance, kind)
             if options.Modern then
                 local x,y,u,v=screenX[a],screenY[a],screenX[b],screenY[b]
                 DrawLine(x,y,u,v,esp.Ink,3,.78,1)
-                local across=(x+u-2*minX)/math.max(1,maxX-minX)
-                local down=(y+v-2*minY)/math.max(1,maxY-minY)
-                local shine
-                if esp.Mode=="Diagonal" then
-                    shine=.5+.5*math.cos(math.pi*(1+(down-across)*.5)-phase)
-                elseif esp.Mode=="Fluid" then
-                    shine=.5+.25*math.sin(esp.Time*1.14+across*2-down)+.25*math.cos(esp.Time*.83+down*3+across)
-                else
-                    shine=.5+.5*math.sin(phase-1.6*across-.9*down)
-                end
-                DrawLine(x,y,u,v,esp.White,1.35,.58+.42*shine,2)
+                DrawLine(x,y,u,v,esp.White,1.35,.9,2)
             else
                 DrawLine(screenX[a], screenY[a], screenX[b], screenY[b], color)
             end
@@ -1821,7 +1884,7 @@ end
 parry.Ring.Confirm=Color3.fromRGB(119,224,177)
 parry.Ring.Shadow=Color3.fromRGB(10,10,12)
 
-local UpdateDaggerAim, RenderDaggerTrajectory, RebuildDaggerGradient
+local UpdateDaggerAim, RenderDaggerTrajectory
 
 local function setupDagger()
     local aimAnimations = {
@@ -1862,7 +1925,7 @@ local function setupDagger()
     end
 
     local gradient, hitGradient, missGradient = {}, {}, {}
-    RebuildDaggerGradient = function()
+    local function RebuildDaggerGradient()
         for i = 0, gradientSteps do
             local fraction = i / gradientSteps
             gradient[i] = LerpColor(options.daggerColor, options.daggerEndColor, fraction)
@@ -2396,6 +2459,183 @@ local function RefreshWorld(now)
 end
 
 local RenderMapEntities, UpdateZombiePositions
+
+-- Survivor outlines share the same camera projection as map highlights.
+do
+    local fx={Enabled=false,Mode="Outline",Next=0,Actors={},Polys={},Count=0}
+    options.SurvivorFX=fx
+    local r6={"Head","Torso","Left Arm","Right Arm","Left Leg","Right Leg"}
+    local r15={"Head","UpperTorso","LowerTorso","LeftUpperArm","RightUpperArm","LeftLowerArm","RightLowerArm",
+        "LeftHand","RightHand","LeftUpperLeg","RightUpperLeg","LeftLowerLeg","RightLowerLeg","LeftFoot","RightFoot"}
+    local function readActor(player)
+        local me=Players.LocalPlayer
+        if not me or player==me or (me.Address and me.Address==player.Address) or TeamName(player)~="Survivors" then return end
+        local model=player.Character
+        if not model then return end
+        local hum=model:FindFirstChild("Humanoid")
+        local root=model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Torso") or model:FindFirstChild("UpperTorso")
+        if not root or not hum or (tonumber(hum.Health) or 1)<=0 then return end
+        local parts={}
+        local names=model:FindFirstChild("UpperTorso") and r15 or r6
+        for _,name in ipairs(names) do
+            local part=model:FindFirstChild(name)
+            local size=part and part.Size
+            if size and size.X>0 and size.Y>0 and size.Z>0 then
+                parts[#parts+1]={Part=part,Size=size,Corners=table.create(24)}
+            end
+        end
+        if #parts>0 then return {Player=player,Model=model.Address or model,Root=root,Parts=parts,Hum=hum} end
+    end
+    function fx.Clear()
+        fx.Next,fx.Round,fx.Actors=0,nil,{}
+    end
+    function fx.Update(now)
+        if not fx.Enabled or not world.InRound() then
+            if fx.Round then fx.Clear() end
+            return
+        end
+        if now<fx.Next and fx.Round==world.Round then return end
+        fx.Next=now+.25
+        local actors={}
+        for _,player in ipairs(Players:GetPlayers()) do
+            local ok,actor=pcall(readActor,player)
+            if ok and actor then actors[#actors+1]=actor end
+        end
+        fx.Round,fx.Actors=world.Round,actors
+    end
+    -- Copy each convex limb projection before the shared hull is reused.
+    function fx.Capture(n,l,t,r,b)
+        fx.Count+=1
+        local poly=fx.Polys[fx.Count]
+        if not poly then poly={x={},y={}} fx.Polys[fx.Count]=poly end
+        poly.n,poly.l,poly.t,poly.r,poly.b=n,l,t,r,b
+        for i=1,n do poly.x[i],poly.y[i]=screenX[hull[i]],screenY[hull[i]] end
+        poly.x[n+1],poly.y[n+1]=poly.x[1],poly.y[1]
+        fx.Top,fx.Bottom=math.min(fx.Top,t),math.max(fx.Bottom,b)
+    end
+    -- Subtract covered parts of an edge so adjoining limbs have no internal wireframe.
+    local starts,ends={},{}
+    local function edge(p,k)
+        local x,y,u,v=p.x[k],p.y[k],p.x[k+1],p.y[k+1]
+        local dx,dy=u-x,v-y
+        if dx*dx+dy*dy<.15 then return end
+        local l,r,t,b=math.min(x,u),math.max(x,u),math.min(y,v),math.max(y,v)
+        local n=0
+        for j=1,fx.Count do
+            local q=fx.Polys[j]
+            if p==q or l>q.r or r<q.l or t>q.b or b<q.t then continue end
+            local lo,hi=0,1
+            for i=1,q.n do
+                local ex,ey=q.x[i+1]-q.x[i],q.y[i+1]-q.y[i]
+                local d=ex*(y-q.y[i])-ey*(x-q.x[i])
+                local slope=ex*dy-ey*dx
+                if math.abs(slope)<.00001 then
+                    if d<-.001 or (math.abs(d)<.001 and ex*dx+ey*dy>0) then hi=0 break end
+                elseif slope>0 then lo=math.max(lo,-d/slope)
+                else hi=math.min(hi,-d/slope) end
+                if lo>=hi then break end
+            end
+            if lo<hi then
+                if lo<=0 and hi>=1 then return end
+                n+=1
+                local i=n
+                while i>1 and starts[i-1]>lo do starts[i],ends[i]=starts[i-1],ends[i-1] i-=1 end
+                starts[i],ends[i]=lo,hi
+            end
+        end
+        local a=0
+        for i=1,n+1 do
+            local z=i<=n and starts[i] or 1
+            if z>a+.001 then
+                local ax,ay,bx,by=x+dx*a,y+dy*a,x+dx*z,y+dy*z
+                local strength=fx.Mode=="Pulse" and .47+.53*math.max(0,1-math.abs((ay+by)*.5-fx.Scan)/fx.Band) or .92
+                if fx.Mode=="Frost" then
+                    DrawLine(ax,ay,bx,by,options.ESP.White,6,.10,1)
+                    DrawLine(ax,ay,bx,by,options.ESP.White,3.3,.19,1)
+                else DrawLine(ax,ay,bx,by,options.ESP.Ink,3,.72,1) end
+                DrawLine(ax,ay,bx,by,options.ESP.White,1.35,strength,2)
+            end
+            if i<=n then a=math.max(a,ends[i]) end
+        end
+    end
+    local function paint(p)
+        if fx.Mode~="Outline" then
+            local alpha=fx.Mode=="Frost" and .21 or .08
+            for i=2,p.n-1 do
+                DrawTriangle(p.x[1],p.y[1],p.x[i],p.y[i],p.x[i+1],p.y[i+1],options.ESP.White,alpha)
+            end
+        end
+        if fx.Mode=="Pulse" and p.t<=fx.Scan+fx.Band and p.b>=fx.Scan-fx.Band then
+            local rows=math.clamp(math.floor(fx.Band*.55),3,12)
+            local step=fx.Band/rows
+            for s=-rows+1,rows-1 do
+                local y=fx.Scan+s*step
+                if y<p.t or y>p.b then continue end
+                local l,r=math.huge,-math.huge
+                for i=1,p.n do
+                    local a,b=p.y[i],p.y[i+1]
+                    if (a<=y and b>y) or (b<=y and a>y) then
+                        local x=p.x[i]+(p.x[i+1]-p.x[i])*(y-a)/(b-a)
+                        l,r=math.min(l,x),math.max(r,x)
+                    end
+                end
+                if r>l then DrawLine(l,y,r,y,options.ESP.White,step*2.15+.35,.24*(1-math.abs(s)/rows)^2,1) end
+            end
+        end
+        for i=1,p.n do edge(p,i) end
+    end
+    -- Reuse per-part corner storage. Only the transform changes between scans.
+    local function projectPart(p)
+        local cf=p.Part.CFrame
+        if not cf then return end
+        local c,r,u,l=cf.Position,cf.RightVector,cf.UpVector,cf.LookVector
+        if not c or not r or not u or not l then return end
+        local x,y,z=c.X,c.Y,c.Z
+        local w,h,d=p.Size.X*.5,p.Size.Y*.5,p.Size.Z*.5
+        local rx,ry,rz=r.X*w,r.Y*w,r.Z*w
+        local ux,uy,uz=u.X*h,u.Y*h,u.Z*h
+        local lx,ly,lz=l.X*d,l.Y*d,l.Z*d
+        p.CX,p.CY,p.CZ=x,y,z
+        p.Right,p.Up,p.Look=r,u,l
+        local out=p.Corners
+        for i=0,7 do
+            local a=i%2==0 and 1 or -1
+            local b=i%4<2 and 1 or -1
+            local e=i>=4 and 1 or -1
+            local k=i*3
+            out[k+1]=x+rx*a+ux*b+lx*e
+            out[k+2]=y+ry*a+uy*b+ly*e
+            out[k+3]=z+rz*a+uz*b+lz*e
+        end
+        Highlight(p,nil,true,nil,fx.Capture)
+    end
+    local function drawActor(actor,time)
+        local model=actor.Player.Character
+        if not model or (model.Address or model)~=actor.Model or TeamName(actor.Player)~="Survivors"
+            or (tonumber(actor.Hum.Health) or 1)<=0 then return end
+        local pos=actor.Root.Position
+        if not pos or not options.ESP.InRange(pos.X,pos.Y,pos.Z) then return end
+        local dx,dy,dz=pos.X-frame.PX,pos.Y-frame.PY,pos.Z-frame.PZ
+        local depth=dx*frame.LX+dy*frame.LY+dz*frame.LZ
+        if depth<.6 or math.abs(dx*frame.RX+dy*frame.RY+dz*frame.RZ)>depth*frame.HalfWidth/frame.Focal+5
+            or math.abs(dx*frame.UX+dy*frame.UY+dz*frame.UZ)>depth*frame.HalfHeight/frame.Focal+5 then return end
+        fx.Count,fx.Top,fx.Bottom=0,math.huge,-math.huge
+        for _,piece in ipairs(actor.Parts) do
+            projectPart(piece)
+        end
+        if fx.Count==0 then return end
+        local h=fx.Bottom-fx.Top
+        fx.Band=math.clamp(h*.17,2,34)
+        fx.Scan=fx.Top+h*.5-(h*.5+fx.Band)*math.cos(time*2.35)
+        for i=1,fx.Count do paint(fx.Polys[i]) end
+    end
+    function fx.Draw(now)
+        if not fx.Enabled or not world.InRound() or fx.Round~=world.Round then return end
+        for _,actor in ipairs(fx.Actors) do
+            if not pcall(drawActor,actor,now) then fx.Next=math.min(fx.Next,now+.12) end
+        end
+    end
+end
 
 local function setupMap()
     local traps, zombies = {}, {}
@@ -3063,9 +3303,10 @@ local function setupHud()
     }
 
     local hud = {X = 40, Y = 200, Width = 230, Lines = {}, NextGenerators = 0, NextKiller = 0, NextRead = 0, NextPerks = 0, Perks = {}, Values = {}, Shown = {}, ReadIndex = 0, WasDown = false}
-    if isfile(style.File) then
-        local x, y, w = string.match(readfile(style.File), "(%-?%d+) (%-?%d+) (%d+)")
-        if x then hud.X, hud.Y, hud.Width = tonumber(x), tonumber(y), math.max(tonumber(w), style.MinWidth) end
+    if isfile and readfile then
+        local ok,data=pcall(function() return isfile(style.File) and readfile(style.File) end)
+        local x, y, w = string.match(ok and type(data)=="string" and data or "", "^(%-?%d+) (%-?%d+) (%d+)%s*$")
+        if x and #x<=8 and #y<=8 and #w<=7 then hud.X, hud.Y, hud.Width = tonumber(x), tonumber(y), math.max(tonumber(w), style.MinWidth) end
     end
 
     local function Create(kind, properties)
@@ -3351,6 +3592,16 @@ local function setupHud()
         hud.Values[shown.Attribute] = ReadAttribute(killer, shown.Attribute)
     end
 
+    local function fitHud()
+        if frame.HalfWidth and frame.HalfWidth*2>=style.MinWidth then
+            local width=math.floor(frame.HalfWidth*2)
+            hud.Width=math.clamp(hud.Width,style.MinWidth,width)
+            hud.X=math.clamp(hud.X,0,width-hud.Width)
+        end
+        if frame.HalfHeight then
+            hud.Y=math.clamp(hud.Y,0,math.max(0,frame.HalfHeight*2-style.TitleHeight))
+        end
+    end
     local function HandleMouse()
         local mouse = hud.Mouse
         if not mouse then
@@ -3368,13 +3619,18 @@ local function setupHud()
             end
         elseif not down and hud.Drag then
             hud.Drag = nil
-            writefile(style.File, string.format("%d %d %d", math.floor(hud.X), math.floor(hud.Y), math.floor(hud.Width)))
+            fitHud()
+            if frame.HalfHeight and hud.Height then
+                hud.Y=math.min(hud.Y,math.max(0,frame.HalfHeight*2-hud.Height-4))
+            end
+            if writefile then pcall(writefile,style.File,string.format("%d %d %d",math.floor(hud.X),math.floor(hud.Y),math.floor(hud.Width))) end
         end
         hud.WasDown = down
         if hud.Drag == "Move" then
             hud.X, hud.Y = x + hud.OffsetX, y + hud.OffsetY
         elseif hud.Drag == "Resize" then
-            hud.Width = math.max(x + hud.OffsetX - hud.X, style.MinWidth)
+            local room=frame.HalfWidth and math.max(style.MinWidth,frame.HalfWidth*2-hud.X) or math.huge
+            hud.Width = math.clamp(x + hud.OffsetX - hud.X,style.MinWidth,room)
         end
     end
 
@@ -3555,7 +3811,7 @@ local function setupHud()
             end
         end
         local function particlesEnabled()
-            return toast.BurstMode and toast.BurstMode~="Off"
+            return toast.ParticlesEnabled and toast.BurstMode and toast.BurstMode~="Off"
         end
         local function launch(now,preview)
             if not particlesEnabled() or not world.LocalRoot then return end
@@ -3573,6 +3829,10 @@ local function setupHud()
                 Left=left,Right=right,Owner=world.CharacterAddress,
                 Seed=now%6.28,Round=world.Round,Alpha=1-math.max(0,toast.Transparency or -1)/100}
         end
+        window:bind("Parry particles",function(v)
+            toast.ParticlesEnabled=v
+            if not v then options.Fun.Burst=nil end
+        end)
         window:bind("Parry burst",function(v)
             toast.BurstMode=v
             options.Fun.Burst=nil
@@ -4108,7 +4368,7 @@ local function setupHud()
     end
     do
         local esp=options.ESP
-        local images={Mini="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\042\000\000\000\020\008\006\000\000\000\251\179\175\134\000\000\001\150\073\068\065\084\120\156\205\215\077\170\130\080\024\198\241\023\023\080\089\212\164\192\065\013\210\066\168\032\095\179\015\250\052\234\084\007\055\034\156\005\184\154\022\229\042\196\037\092\158\184\023\110\145\083\143\007\254\035\007\207\207\137\028\137\254\029\041\165\033\165\180\164\148\145\148\050\150\082\170\146\139\127\183\097\048\232\219\121\060\030\230\253\126\079\194\048\076\023\139\069\054\157\078\243\201\100\082\106\216\196\054\012\176\192\244\134\188\221\110\166\016\226\233\121\094\214\235\245\242\086\171\149\055\155\077\045\097\027\006\088\096\130\237\133\020\066\024\066\136\100\062\159\103\237\118\091\027\240\051\088\096\130\013\070\186\094\175\214\225\112\072\187\221\174\118\220\103\048\193\006\035\093\046\151\008\114\060\048\077\179\082\193\004\027\140\116\062\159\099\215\117\181\163\138\130\013\070\010\195\080\141\199\099\237\160\162\096\131\145\078\167\147\026\141\070\121\163\209\168\100\176\193\072\199\227\081\057\142\163\029\084\020\108\048\210\126\191\175\060\020\070\218\237\118\202\182\109\237\160\162\096\131\145\182\219\173\026\014\135\121\189\094\175\100\176\193\072\155\205\038\174\058\020\070\090\175\215\145\235\186\153\110\080\081\176\193\072\171\213\202\242\060\047\237\116\058\121\173\086\171\084\048\193\006\035\045\151\075\035\008\130\196\113\156\012\031\088\221\184\191\096\129\009\054\024\095\055\168\032\008\076\223\247\159\182\109\191\110\080\186\145\048\192\002\019\108\111\119\082\223\247\129\077\102\179\089\138\055\025\012\006\121\191\223\047\053\108\098\027\006\088\096\250\122\203\103\102\131\153\045\102\142\152\057\102\102\085\114\241\239\054\012\111\191\034\063\184\188\188\212\227\093\154\179\000\000\000\000\073\069\078\068\174\066\096\130",Window="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\022\000\000\000\022\008\006\000\000\000\196\180\108\059\000\000\001\221\073\068\065\084\120\156\173\213\093\174\193\064\028\005\240\073\023\128\018\079\132\007\018\090\042\065\194\180\196\055\069\038\058\177\011\079\077\102\001\093\141\120\097\065\222\236\064\186\132\155\051\049\009\174\139\222\180\201\137\116\250\063\191\134\070\135\144\187\131\115\174\113\206\139\156\243\045\231\220\231\156\139\015\241\111\179\232\104\228\213\225\121\158\238\121\094\224\186\238\217\113\156\107\171\213\010\155\205\230\219\096\006\179\232\160\011\227\001\221\108\054\058\099\108\223\237\118\175\249\124\062\204\100\050\097\058\157\254\042\152\069\007\093\024\176\036\202\024\211\024\099\001\046\100\179\217\175\193\231\160\123\195\003\152\128\139\179\217\236\156\203\229\228\192\110\183\011\079\167\083\164\160\131\046\012\088\048\201\122\189\222\226\078\234\206\024\188\092\046\191\202\088\251\107\029\159\170\015\011\038\089\173\086\126\163\209\008\117\093\151\081\005\117\030\117\029\022\076\178\092\046\133\101\089\177\193\176\096\018\215\117\069\189\094\143\013\134\005\147\044\022\011\081\171\213\194\084\042\037\115\060\030\101\212\121\212\117\088\048\201\124\062\023\166\105\062\012\226\129\168\130\138\122\120\175\214\239\097\088\048\201\116\058\141\029\134\073\038\147\137\048\012\035\182\159\002\022\076\050\030\143\069\181\090\013\147\201\164\140\026\084\231\081\215\097\193\036\163\209\072\084\042\149\216\096\088\048\201\112\056\244\227\134\097\146\193\096\176\181\044\235\090\040\020\194\195\225\240\246\033\189\091\071\023\006\044\152\164\223\239\023\059\157\206\185\092\046\203\139\207\197\111\131\046\012\088\048\001\107\189\094\047\048\077\243\138\127\078\034\145\248\087\208\133\001\011\166\124\039\059\142\163\219\182\189\055\012\067\190\147\163\162\232\160\011\003\214\195\046\098\219\054\240\160\221\110\159\113\103\124\173\082\169\244\054\152\193\044\058\232\194\120\185\239\081\074\053\074\105\145\082\186\165\148\250\148\082\241\033\254\109\022\157\135\205\244\007\215\147\030\160\238\088\208\165\000\000\000\000\073\069\078\068\174\066\096\130",
+        local images={Alert="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\022\000\000\000\022\008\006\000\000\000\196\180\108\059\000\000\002\040\073\068\065\084\120\156\181\085\187\138\194\080\016\085\144\169\124\191\048\226\039\136\063\032\022\054\182\226\130\136\133\224\007\216\218\216\088\089\040\138\143\202\198\070\124\252\131\182\234\023\040\104\039\104\103\179\197\130\085\118\150\115\137\033\137\055\174\176\108\224\192\048\115\206\009\153\153\123\227\112\216\060\068\228\034\162\044\017\053\136\104\074\068\107\013\083\045\135\154\203\078\047\051\116\018\209\007\017\173\098\177\216\181\082\169\124\117\058\157\239\201\100\194\000\098\228\080\003\071\227\058\127\051\245\018\209\088\081\148\107\183\219\085\047\151\011\159\078\039\094\046\151\060\028\014\005\016\035\135\026\056\224\066\003\237\043\211\069\038\147\249\060\028\014\188\219\237\184\084\042\177\162\040\028\141\070\077\064\014\053\112\192\133\006\218\039\115\237\243\199\032\156\207\103\030\141\070\028\143\199\077\102\233\116\090\192\152\003\007\092\104\052\243\177\169\045\232\019\062\009\111\007\049\018\137\152\080\046\151\089\085\085\001\196\214\058\052\208\106\109\249\048\078\127\133\126\109\183\091\241\153\225\112\216\132\193\096\192\143\007\177\181\014\013\180\240\208\006\234\130\113\022\019\198\048\138\197\034\135\066\161\039\180\219\109\221\024\177\140\003\045\060\180\109\201\194\184\129\245\193\164\209\055\153\168\217\108\234\198\136\101\028\104\225\001\047\120\194\120\138\221\092\044\022\028\012\006\165\168\215\235\186\049\098\059\030\060\224\005\079\024\175\177\248\253\126\159\003\129\128\020\181\090\077\055\070\108\199\131\007\188\224\249\150\113\181\090\213\141\017\191\107\044\090\049\159\207\217\239\247\075\145\076\038\249\118\187\009\032\182\227\193\195\216\010\049\188\227\241\040\250\228\243\249\164\120\028\010\187\058\180\240\048\014\079\095\183\066\161\032\021\165\082\041\222\239\247\002\136\101\028\104\173\235\102\058\032\120\179\215\235\053\161\213\106\233\061\070\108\173\067\243\116\064\172\071\026\003\240\120\060\038\228\114\057\190\223\239\002\136\173\117\104\158\142\180\236\018\122\108\136\219\237\214\145\072\036\004\140\185\199\038\216\094\066\178\107\115\179\217\112\062\159\023\253\051\154\001\200\161\006\206\203\107\243\213\069\143\073\207\102\051\238\245\122\002\136\145\123\251\162\255\215\095\147\229\005\127\250\153\254\000\152\149\180\137\254\132\111\171\000\000\000\000\073\069\078\068\174\066\096\130",Mini="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\042\000\000\000\020\008\006\000\000\000\251\179\175\134\000\000\001\150\073\068\065\084\120\156\205\215\077\170\130\080\024\198\241\023\023\080\089\212\164\192\065\013\210\066\168\032\095\179\015\250\052\234\084\007\055\034\156\005\184\154\022\229\042\196\037\092\158\184\023\110\145\083\143\007\254\035\007\207\207\137\028\137\254\029\041\165\033\165\180\164\148\145\148\050\150\082\170\146\139\127\183\097\048\232\219\121\060\030\230\253\126\079\194\048\076\023\139\069\054\157\078\243\201\100\082\106\216\196\054\012\176\192\244\134\188\221\110\166\016\226\233\121\094\214\235\245\242\086\171\149\055\155\077\045\097\027\006\088\096\130\237\133\020\066\024\066\136\100\062\159\103\237\118\091\027\240\051\088\096\130\013\070\186\094\175\214\225\112\072\187\221\174\118\220\103\048\193\006\035\093\046\151\008\114\060\048\077\179\082\193\004\027\140\116\062\159\099\215\117\181\163\138\130\013\070\010\195\080\141\199\099\237\160\162\096\131\145\078\167\147\026\141\070\121\163\209\168\100\176\193\072\199\227\081\057\142\163\029\084\020\108\048\210\126\191\175\060\020\070\218\237\118\202\182\109\237\160\162\096\131\145\182\219\173\026\014\135\121\189\094\175\100\176\193\072\155\205\038\174\058\020\070\090\175\215\145\235\186\153\110\080\081\176\193\072\171\213\202\242\060\047\237\116\058\121\173\086\171\084\048\193\006\035\045\151\075\035\008\130\196\113\156\012\031\088\221\184\191\096\129\009\054\024\095\055\168\032\008\076\223\247\159\182\109\191\110\080\186\145\048\192\002\019\108\111\119\082\223\247\129\077\102\179\089\138\055\025\012\006\121\191\223\047\053\108\098\027\006\088\096\250\122\203\103\102\131\153\045\102\142\152\057\102\102\085\114\241\239\054\012\111\191\034\063\184\188\188\212\227\093\154\179\000\000\000\000\073\069\078\068\174\066\096\130",Window="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\022\000\000\000\022\008\006\000\000\000\196\180\108\059\000\000\001\221\073\068\065\084\120\156\173\213\093\174\193\064\028\005\240\073\023\128\018\079\132\007\018\090\042\065\194\180\196\055\069\038\058\177\011\079\077\102\001\093\141\120\097\065\222\236\064\186\132\155\051\049\009\174\139\222\180\201\137\116\250\063\191\134\070\135\144\187\131\115\174\113\206\139\156\243\045\231\220\231\156\139\015\241\111\179\232\104\228\213\225\121\158\238\121\094\224\186\238\217\113\156\107\171\213\010\155\205\230\219\096\006\179\232\160\011\227\001\221\108\054\058\099\108\223\237\118\175\249\124\062\204\100\050\097\058\157\254\042\152\069\007\093\024\176\036\202\024\211\024\099\001\046\100\179\217\175\193\231\160\123\195\003\152\128\139\179\217\236\156\203\229\228\192\110\183\011\079\167\083\164\160\131\046\012\088\048\201\122\189\222\226\078\234\206\024\188\092\046\191\202\088\251\107\029\159\170\015\011\038\089\173\086\126\163\209\008\117\093\151\081\005\117\030\117\029\022\076\178\092\046\133\101\089\177\193\176\096\018\215\117\069\189\094\143\013\134\005\147\044\022\011\081\171\213\194\084\042\037\115\060\030\101\212\121\212\117\088\048\201\124\062\023\166\105\062\012\226\129\168\130\138\122\120\175\214\239\097\088\048\201\116\058\141\029\134\073\038\147\137\048\012\035\182\159\002\022\076\050\030\143\069\181\090\013\147\201\164\140\026\084\231\081\215\097\193\036\163\209\072\084\042\149\216\096\088\048\201\112\056\244\227\134\097\146\193\096\176\181\044\235\090\040\020\194\195\225\240\246\033\189\091\071\023\006\044\152\164\223\239\023\059\157\206\185\092\046\203\139\207\197\111\131\046\012\088\048\001\107\189\094\047\048\077\243\138\127\078\034\145\248\087\208\133\001\011\166\124\039\059\142\163\219\182\189\055\012\067\190\147\163\162\232\160\011\003\214\195\046\098\219\054\240\160\221\110\159\113\103\124\173\082\169\244\054\152\193\044\058\232\194\120\185\239\081\074\053\074\105\145\082\186\165\148\250\148\082\241\033\254\109\022\157\135\205\244\007\215\147\030\160\238\088\208\165\000\000\000\000\073\069\078\068\174\066\096\130",
 Pallet="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\022\000\000\000\022\008\006\000\000\000\196\180\108\059\000\000\002\137\073\068\065\084\120\156\149\213\205\074\114\065\028\199\241\193\011\168\076\092\037\184\040\072\205\023\044\200\209\194\222\052\051\014\058\088\221\066\217\074\056\075\013\239\165\104\087\023\224\174\109\109\091\029\239\033\108\160\149\187\135\239\208\200\209\014\234\035\252\033\102\254\191\207\188\120\242\008\225\251\040\165\066\074\169\184\082\170\165\148\234\040\165\220\005\213\249\237\037\019\018\065\159\102\179\025\110\054\155\253\090\173\230\149\074\165\209\238\238\174\206\231\243\115\139\030\122\201\144\197\152\066\027\141\070\216\113\156\231\066\161\048\138\197\098\058\018\137\232\245\245\245\165\138\094\050\100\049\176\012\234\056\078\200\113\156\062\019\209\104\116\105\112\182\200\254\226\125\076\224\120\165\082\241\054\054\054\150\070\114\185\156\190\185\185\209\015\015\015\250\233\233\073\223\223\223\155\113\012\044\076\113\121\121\217\098\165\032\032\155\205\078\001\031\031\031\250\251\251\091\143\199\099\083\252\253\245\245\165\095\095\095\039\025\044\076\081\175\215\059\000\225\112\216\084\187\221\014\004\024\003\239\245\122\102\049\155\001\165\108\158\113\076\113\113\113\225\102\050\153\201\004\077\195\225\240\015\224\047\123\018\122\232\245\195\088\152\162\086\171\185\233\116\122\010\182\141\000\215\215\215\006\008\186\138\159\159\031\051\198\041\109\030\011\083\156\159\159\187\059\059\059\122\109\109\205\212\203\203\139\185\183\121\087\193\098\131\193\192\244\218\156\045\044\076\081\173\086\221\084\042\053\153\184\187\187\051\192\231\231\167\126\123\123\051\071\155\013\219\013\004\193\088\152\226\236\236\108\010\094\020\164\088\140\069\089\156\077\176\025\063\140\041\078\079\079\221\100\050\025\008\115\092\255\029\191\191\191\007\062\110\254\013\096\097\138\147\147\019\055\145\072\232\213\213\085\083\172\014\192\023\227\007\024\123\124\124\212\221\110\087\095\093\093\153\093\211\111\079\102\243\088\152\226\248\248\216\221\222\222\158\076\208\228\121\222\004\224\091\182\115\182\024\099\142\030\030\055\063\140\133\041\142\142\142\058\179\176\109\244\003\236\054\232\042\024\227\148\126\024\083\148\203\229\086\038\147\025\249\225\160\199\109\246\042\130\078\066\097\097\138\195\195\195\248\254\254\190\199\175\211\202\202\138\190\189\189\253\003\048\190\076\097\096\097\002\135\014\014\014\250\169\084\106\196\127\206\178\200\108\145\197\192\194\052\191\201\165\082\041\092\044\022\159\147\201\228\200\238\252\127\138\012\089\012\172\169\183\072\177\088\004\239\239\237\237\121\172\188\181\181\165\055\055\055\231\022\061\244\146\033\139\017\248\222\147\082\134\164\148\113\041\101\075\074\217\145\082\186\011\170\243\219\075\102\234\101\250\015\017\089\019\051\202\229\044\038\000\000\000\000\073\069\078\068\174\066\096\130",
 Gift="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\022\000\000\000\022\008\006\000\000\000\196\180\108\059\000\000\002\095\073\068\065\084\120\156\173\149\205\074\058\081\024\198\015\094\064\106\229\170\192\069\073\126\100\160\066\029\063\200\062\252\168\024\242\224\069\248\181\017\230\002\188\133\246\238\004\119\006\094\066\107\175\032\105\035\116\001\250\046\132\104\247\231\055\052\050\245\143\172\104\224\097\206\121\223\231\249\157\051\048\051\071\041\207\101\140\241\025\099\194\198\152\186\049\166\107\140\177\215\168\251\230\037\227\083\159\093\181\090\045\088\171\213\122\213\106\117\154\203\229\230\233\116\090\082\169\212\151\194\131\151\012\089\024\239\160\183\183\183\065\203\178\134\039\039\039\243\221\221\093\217\218\218\146\205\205\205\111\009\047\025\178\048\096\057\080\203\178\124\150\101\245\104\132\066\033\199\220\110\183\229\225\225\065\030\031\031\101\056\028\202\246\246\246\010\196\152\026\061\060\120\169\147\125\131\247\096\002\014\151\074\165\233\206\206\206\042\124\127\127\047\079\079\079\210\239\247\101\185\092\202\096\048\112\118\134\024\083\163\135\007\175\155\131\001\011\166\186\185\185\169\179\146\247\241\048\079\038\019\137\068\034\210\233\116\228\229\229\069\238\238\238\028\049\166\070\015\143\023\140\096\193\084\215\215\215\221\163\163\035\009\006\131\210\106\181\028\227\108\054\147\215\215\087\089\044\022\050\030\143\229\249\249\217\153\035\198\212\232\049\199\075\134\044\012\088\048\213\213\213\149\157\076\038\157\162\011\229\254\081\212\191\234\113\135\001\011\166\170\086\171\246\225\225\225\010\236\026\062\234\187\061\088\048\085\165\082\177\019\137\132\004\002\001\025\141\070\191\222\049\089\024\176\096\170\114\185\108\199\227\113\167\216\108\054\087\000\140\094\173\171\147\133\001\011\166\186\188\188\092\129\221\093\187\171\123\245\221\058\044\152\234\226\226\194\142\197\098\127\006\134\005\083\157\159\159\219\209\104\084\252\126\191\035\215\232\206\127\090\135\005\083\157\157\157\217\007\007\007\127\006\134\005\083\021\139\197\238\095\131\097\170\211\211\211\122\050\153\156\123\141\063\125\043\188\096\088\048\085\161\080\008\031\031\031\079\249\059\109\108\108\072\163\209\248\047\188\078\100\200\194\128\005\019\176\047\159\207\247\226\241\248\156\047\007\195\111\068\022\006\044\152\206\063\057\151\203\005\179\217\236\048\022\139\205\221\157\255\068\100\200\194\128\245\238\020\201\102\179\192\123\153\076\102\202\202\251\251\251\178\183\183\247\165\240\224\037\067\022\198\167\231\158\214\218\167\181\014\107\173\235\090\235\174\214\218\094\163\238\155\151\204\187\195\244\031\116\123\073\132\029\163\088\014\000\000\000\000\073\069\078\068\174\066\096\130",
 Trap="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\022\000\000\000\022\008\006\000\000\000\196\180\108\059\000\000\002\145\073\068\065\084\120\156\157\149\207\074\050\081\024\198\015\094\064\101\017\045\250\051\144\066\169\025\084\148\071\139\082\203\172\024\242\048\221\066\162\027\017\102\225\210\141\087\081\187\160\157\221\065\212\206\093\023\048\237\091\134\028\104\017\238\062\126\135\012\071\071\171\111\224\129\247\188\239\243\252\230\255\140\016\003\155\082\042\164\148\178\148\082\142\082\170\174\148\114\127\080\253\203\075\038\036\130\182\082\169\020\046\149\074\205\098\177\232\101\050\153\238\246\246\182\222\218\218\154\040\060\120\201\144\133\225\131\094\094\094\134\109\219\190\079\165\082\221\165\165\037\061\055\055\167\103\103\103\127\037\188\100\200\194\128\101\160\182\109\135\108\219\110\050\152\159\159\031\011\168\213\106\070\227\230\100\191\224\077\152\128\173\147\147\019\111\113\113\113\108\104\119\119\087\127\124\124\024\081\143\243\193\128\005\083\092\092\092\056\236\105\210\233\062\063\063\235\215\215\087\035\234\073\094\088\048\197\249\249\121\125\115\115\083\135\195\225\064\149\203\101\221\235\245\244\213\213\149\017\053\189\113\126\088\048\197\217\217\153\155\076\038\003\077\150\101\233\183\183\055\253\240\240\240\221\163\166\199\044\040\003\011\166\040\022\139\238\198\198\070\160\233\246\246\086\191\191\191\235\088\044\166\171\213\170\017\053\061\102\065\025\088\048\197\233\233\169\155\072\036\244\204\204\140\079\249\124\094\127\126\126\234\070\163\097\214\237\118\219\136\154\030\051\060\195\057\088\048\069\161\080\112\227\241\184\111\200\179\249\242\242\098\068\061\012\014\154\247\005\011\166\056\062\062\030\001\007\029\209\032\056\232\140\006\193\048\069\062\159\119\185\110\253\193\250\250\186\185\134\055\055\055\190\064\165\082\049\026\236\225\193\075\166\223\131\005\083\228\114\057\151\193\244\244\180\017\071\197\093\095\089\089\249\238\033\214\145\072\100\164\135\151\076\191\007\011\166\200\102\179\238\218\218\154\105\058\142\099\158\211\235\235\107\031\000\221\221\221\233\199\199\199\145\062\094\050\100\089\195\130\041\142\142\142\234\044\022\022\022\180\231\121\250\233\233\105\036\140\150\151\151\245\234\234\106\224\140\012\089\024\176\096\138\195\195\067\039\153\076\118\091\173\150\217\115\167\211\249\190\081\191\021\025\178\048\096\193\020\007\007\007\214\222\222\158\199\151\235\175\192\097\193\128\005\019\112\104\127\127\191\025\143\199\187\188\057\083\083\083\255\037\178\048\096\193\052\223\228\076\038\019\078\167\211\247\177\088\204\124\147\255\010\037\067\022\006\044\223\095\036\157\078\003\111\238\236\236\120\236\057\026\141\154\199\107\146\240\224\037\067\022\070\224\127\079\074\025\146\082\090\082\074\071\074\089\151\082\186\063\168\254\229\037\227\251\153\254\003\210\059\221\057\032\168\080\205\000\000\000\000\073\069\078\068\174\066\096\130",
@@ -4144,7 +4404,7 @@ Zombie="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000
             end
         end
         function esp.Mark(kind,x,y,g,scale,edges)
-            if not options.Icons[kind] then return end
+            if not options.Icons[kind=="Alert" and "Gen" or kind] then return end
             if x<0 or y<0 or x>frame.HalfWidth*2 or y>frame.HalfHeight*2 then return end
             esp.Used+=1
             local q=queue[esp.Used]
@@ -4197,6 +4457,7 @@ Zombie="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000
             end
             badgeVector(slot[1],"Size",w,h)
             badgeVector(slot[1],"Position",x,y)
+            if name=="Alert" then Set(slot[1],"Transparency",.91+.09*math.cos(tick()*4.6)) end
             Show(slot[1],true)
             if g then
                 Set(slot[2],"Text",q.label)
@@ -4225,7 +4486,7 @@ Zombie="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000
         end
         function esp.Finish()
             for _,pool in pairs(plates) do pool.used=0 end
-            for _,kind in ipairs({"Gen","Trap","Gift","Zombie","Pallet","Window"}) do
+            for _,kind in ipairs({"Gen","Trap","Gift","Zombie","Pallet","Window","Alert"}) do
                 for i=1,esp.Used do
                     local q=queue[i]
                     if q.kind==kind then placeBadge(q) end
@@ -4938,8 +5199,11 @@ Zombie="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000
             end
             return
         end
+        fitHud()
         local w=hud.Width
-        if hud.Drawn==hud.Lines and hud.LastX==hud.X and hud.LastY==hud.Y and hud.LastW==w then return end
+        if hud.Drawn==hud.Lines and hud.LastX==hud.X and hud.LastY==hud.Y and hud.LastW==w
+            and hud.LastScreenH==frame.HalfHeight and hud.LastDrag==hud.Drag then return end
+        hud.LastScreenH,hud.LastDrag=frame.HalfHeight,hud.Drag
         for kind in pairs(pools) do used[kind]=0 end
         local y=style.TitleHeight+6
         local count=0
@@ -5153,7 +5417,10 @@ local function Render()
         options.ESP.Time=now-options.ESP.Start
     end
     parry.Ring.Visible=false
-    if not guard.Try("CameraUpdate",UpdateCamera,tick()) then frame.Ready=false end
+    local sample=tick()
+    guard.Try("CameraUpdate",UpdateCamera,sample)
+    frame.Ready=frame.ViewTime~=nil and frame.ViewMap==world.MapAddress
+        and sample>=frame.ViewTime and sample-frame.ViewTime<=.045
     if frame.Ready and world.MapAddress and not vault.Scanning then
         if options.bPalletESP then
             for _, entry in trackers.Pallets.Entries do
@@ -5167,7 +5434,10 @@ local function Render()
             for _, entry in trackers.Generators.Entries do
                 if not options.HiddenGenerator(entry) and (not options.Modern or options.ESP.InRange(entry.Pose.CX,entry.Pose.CY,entry.Pose.CZ)) then
                     local color = GeneratorColor(entry)
-                    local edges=Highlight(entry.Pose, color, true)
+                    local alert=options.Icons.Gen and entry.AlertUntil and tick()<entry.AlertUntil
+                        and not entry.Completed and (options.Modern or options.ESP.InRange(entry.Pose.CX,entry.Pose.CY,entry.Pose.CZ))
+                    entry.Pose.StaticGen=true
+                    local edges=Highlight(entry.Pose, color, true,nil,nil,alert)
                     if (options.Modern and options.Icons.Gen) or (not options.Modern and entry.Text~="") then
                         DrawLabel(entry.Pose, entry.Text, color,entry,edges)
                     end
@@ -5178,6 +5448,7 @@ local function Render()
             for _,pose in ipairs(gifts.Poses) do Highlight(pose,options.giftColor,nil,"Gift") end
         end
         RenderMapEntities()
+        if options.SurvivorFX.Enabled then guard.Try("SurvivorDraw",options.SurvivorFX.Draw,tick()) end
         if options.bShowParryRange and parry.HasDagger and options.bAutoParry then guard.Try("RangeDisplay",RenderParry) end
         if options.bDaggerTrajectory or world.VeilAim.Enabled then guard.Try("SpearDraw",RenderDaggerTrajectory) end
     end
@@ -5312,6 +5583,7 @@ AddJob("Main", false, function()
             if options.bZombieESP then UpdateZombiePositions() end
             if options.bGiftESP then gifts.Update(map, tick()) end
             weaponTags.Update(tick())
+            if options.SurvivorFX.Enabled then guard.Try("SurvivorUpdate",options.SurvivorFX.Update,tick()) end
             if options.bInfoHud and world.InRound() then guard.Try("HudUpdate",UpdateInfoHud,tick()) end
             if options.bWindowESP and map and restorePending then
                 restorePending = false
@@ -5905,6 +6177,11 @@ window:bind("ESP icons",function(v)
     end
     options.Icons=selected
 end)
+window:bind("Survivor ESP",function(v)
+    options.SurvivorFX.Enabled=v
+    options.SurvivorFX.Clear()
+end)
+window:bind("Survivor style",function(v) options.SurvivorFX.Mode=v end)
 window:bind("Generator ESP", function(v) options.bGeneratorESP = v end)
 window:bind("Kicked generator color", function(v) options.bKickedColor = v end)
 window:bind("Pallet ESP", function(v) options.bPalletESP = v end)
@@ -5940,15 +6217,6 @@ window:bind("Window", function(c) options.windowColor = c end)
 window:bind("Bear trap", function(c) options.trapColor = c end)
 window:bind("Cure zombie", function(c) options.zombieColor = c end)
 window:bind("Gift", function(c) options.giftColor = c end)
-window:bind("Enemy dagger start", function(c)
-        options.daggerColor = c
-        RebuildDaggerGradient()
-    end)
-window:bind("Enemy dagger end", function(c)
-        options.daggerEndColor = c
-        RebuildDaggerGradient()
-    end)
-window:bind("React parry range", function(c) parryRangeColor = c end)
 window:sync()
 function guard.ConnectRender()
     guard.LastFrame=tick()
@@ -5960,9 +6228,11 @@ function guard.ConnectRender()
         if not Running() or guard.RenderEpoch~=epoch then return end
         guard.LastFrame=tick()
         if guard.Paused then return end
+        guard.ResumeOverlay()
         if guard.Try("RenderFrame",Render) then
-            guard.FailedFrames=0
+            guard.FailedFrames,guard.FailureSince=0,nil
         else
+            guard.FailureSince=guard.FailureSince or tick()
             guard.FailedFrames=(guard.FailedFrames or 0)+1
             if guard.FailedFrames>=3 and tick()>=(guard.NextRecovery or 0) then
                 guard.NextRecovery=tick()+3
@@ -5977,6 +6247,12 @@ function window.checkFrames()
     if not Running() then return end
     local now=tick()
     if now-guard.Heartbeat>6 then return "scheduler timeout" end
+    if not guard.Paused and guard.FailureSince and (guard.FailedFrames or 0)>=12
+        and now-guard.FailureSince>=6 and now>=(window.nextRenderRestart or 0)
+        and isrbxactive() and workspace.CurrentCamera then
+        window.nextRenderRestart=now+60
+        return "persistent render failure"
+    end
     if guard.Paused and guard.Fault and now-guard.FaultSince>=2 then
         local ok,reason=pcall(guard.Problem)
         if ok and reason==guard.Fault and (reason=="JobId changed" or reason:find("was rebuilt",1,true)) then
@@ -6008,7 +6284,7 @@ local function viewport()
 end
 -- A missing camera should never block the Drawing overlay.
 local ready,initial=pcall(viewport)
-local view=ready and initial or {X=720,Y=550}
+local view=ready and initial and {X=initial.X,Y=initial.Y} or {X=720,Y=550}
 local waitingForView=not (ready and initial)
 local mouse={X=-1,Y=-1}
 local pointer,player
@@ -6046,6 +6322,11 @@ local function box(a,b,w,h,c,z)
     d.Filled=true
 end
 local artwork={
+    ["lens185"]="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\016\000\000\000\016\008\006\000\000\000\031\243\255\097\000\000\000\244\073\068\065\084\120\156\157\147\191\010\130\080\024\197\043\193\205\192\089\130\222\192\173\173\231\104\105\206\181\033\104\013\002\215\094\160\189\181\218\126\052\007\013\182\133\207\033\109\226\208\031\056\134\094\174\010\013\007\229\126\223\249\221\207\115\175\061\160\103\145\011\140\001\191\161\254\147\185\016\002\071\032\007\094\082\010\068\192\160\011\048\147\241\009\236\129\021\176\005\030\002\157\052\153\021\016\202\124\007\002\163\201\249\060\055\130\236\154\000\071\237\108\154\171\058\000\133\217\083\006\150\107\236\182\192\038\154\098\097\002\198\042\172\058\000\067\245\197\038\192\087\097\219\001\024\169\111\109\203\032\085\218\078\011\096\041\192\212\006\136\084\220\052\152\231\031\064\006\036\064\223\006\024\232\156\095\074\123\162\111\030\105\231\076\181\027\224\053\093\036\087\231\092\084\110\097\169\068\230\239\251\181\010\177\141\027\232\168\098\005\054\213\216\158\204\053\072\235\143\098\081\021\114\249\007\080\066\190\230\243\191\128\154\222\201\255\102\131\081\105\165\056\000\000\000\000\073\069\078\068\174\066\096\130",
+    ["lens245"]="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\016\000\000\000\016\008\006\000\000\000\031\243\255\097\000\000\000\244\073\068\065\084\120\156\157\147\177\010\130\080\024\133\043\193\173\160\089\132\222\160\173\173\231\104\105\206\181\065\104\013\004\215\094\160\189\181\090\155\131\134\218\194\231\144\224\027\196\193\010\142\161\151\171\066\195\065\185\255\127\190\251\123\238\181\007\244\044\114\129\009\048\110\168\255\100\046\076\129\035\144\001\133\148\000\001\048\232\002\044\100\124\001\123\032\004\034\224\041\208\073\147\089\001\083\153\031\128\103\052\057\159\231\086\144\093\019\224\168\157\077\115\085\007\032\055\123\202\192\050\141\221\022\216\076\083\172\076\192\068\133\176\003\048\082\095\108\002\198\042\068\029\000\095\125\027\091\006\137\210\118\090\000\107\001\230\054\064\160\226\182\193\188\252\000\082\224\014\244\109\128\129\206\185\080\218\051\125\179\175\157\083\213\110\192\176\233\034\185\058\231\188\114\011\075\221\101\254\190\095\171\016\219\184\158\142\042\086\096\115\141\061\148\185\006\105\253\081\044\170\066\046\255\000\074\200\215\124\254\023\080\211\027\217\113\026\146\234\034\063\056\000\000\000\000\073\069\078\068\174\066\096\130",
+    ["nav1_172"]="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\016\000\000\000\016\008\006\000\000\000\031\243\255\097\000\000\000\161\073\068\065\084\120\156\173\147\177\013\131\048\020\068\093\208\123\004\022\240\052\153\192\075\176\006\043\176\192\171\040\034\198\096\027\010\010\162\072\047\146\019\001\017\194\197\053\231\187\179\238\251\059\000\225\004\189\056\212\156\153\035\240\020\241\074\064\002\070\096\005\054\177\202\165\127\001\015\096\001\102\032\003\147\200\114\139\154\221\128\164\096\000\026\185\078\004\185\065\077\218\011\024\189\165\057\234\235\217\172\246\043\032\218\051\255\024\090\081\114\089\109\252\004\244\078\122\179\111\087\152\023\209\022\149\038\181\111\079\095\037\224\118\133\042\067\172\242\140\183\023\169\202\042\087\249\076\151\190\243\011\138\036\072\207\200\243\092\203\000\000\000\000\073\069\078\068\174\066\096\130",
+    ["nav1_210"]="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\016\000\000\000\016\008\006\000\000\000\031\243\255\097\000\000\000\161\073\068\065\084\120\156\173\147\177\013\131\048\020\068\093\208\123\004\022\240\052\153\192\075\176\006\043\176\003\069\196\024\232\045\067\065\065\020\233\069\114\034\032\066\184\184\230\124\119\214\125\127\007\032\156\160\023\135\154\051\115\004\158\034\094\009\072\192\008\172\192\038\086\185\244\047\224\001\044\192\012\100\096\018\089\110\081\179\027\144\020\012\064\035\215\137\032\055\168\073\123\001\163\183\052\071\125\061\155\213\126\005\068\123\230\031\067\043\074\046\171\141\159\128\222\073\111\246\237\010\243\034\218\162\210\164\246\237\233\171\004\220\174\080\101\136\085\158\241\246\034\085\089\229\042\159\233\210\119\126\001\096\188\186\207\093\111\016\205\000\000\000\000\073\069\078\068\174\066\096\130",
+    ["nav1_237"]="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\016\000\000\000\016\008\006\000\000\000\031\243\255\097\000\000\000\161\073\068\065\084\120\156\173\147\177\013\131\048\020\068\093\208\123\004\022\240\052\153\192\075\176\006\043\176\003\069\196\024\044\242\106\010\010\162\072\047\146\019\001\017\194\197\053\231\187\179\238\251\059\000\225\004\189\056\212\156\153\035\240\020\241\074\064\002\070\096\005\054\177\202\165\127\001\015\096\001\102\032\003\147\200\114\139\154\221\128\164\096\000\026\185\078\004\185\065\077\218\011\024\189\165\057\234\235\217\172\246\043\032\218\051\255\024\090\081\114\089\109\252\004\244\078\122\179\111\087\152\023\209\022\149\038\181\111\079\095\037\224\118\133\042\067\172\242\140\183\023\169\202\042\087\249\076\151\190\243\011\026\231\011\222\126\146\135\251\000\000\000\000\073\069\078\068\174\066\096\130",
     liveChip="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\098\000\000\000\024\008\006\000\000\000\001\028\040\169\000\000\002\139\073\068\065\084\120\156\237\154\075\146\218\048\016\134\057\070\198\216\194\047\252\032\202\016\176\103\082\019\251\008\115\134\172\066\014\193\065\114\129\020\167\224\016\185\067\022\156\130\170\078\253\045\217\024\198\012\084\037\051\102\209\139\175\074\037\217\011\235\083\119\203\178\071\186\042\070\047\041\071\186\102\018\093\151\107\093\151\091\093\151\059\093\151\123\093\151\244\042\021\040\132\170\216\235\170\216\233\170\216\234\170\088\235\170\072\250\231\218\112\078\002\004\108\062\126\093\082\052\207\073\165\017\057\161\162\187\137\075\031\090\198\006\213\131\231\008\106\076\142\239\145\074\066\138\238\115\154\061\045\032\103\115\078\072\159\132\021\086\126\168\211\118\210\033\224\206\063\067\035\230\133\012\017\114\042\038\208\073\019\041\171\087\068\176\132\117\254\229\051\185\177\207\171\189\021\016\120\012\162\162\075\211\127\016\034\145\113\009\055\154\080\246\056\039\155\174\078\069\152\072\128\004\039\080\070\002\175\120\143\028\008\136\020\057\241\132\198\096\234\027\226\009\247\241\024\203\048\066\068\198\101\144\178\172\140\213\177\008\083\019\246\109\036\216\040\224\149\111\039\223\077\003\114\179\144\060\011\218\232\195\024\011\105\034\228\084\134\164\168\094\016\025\054\077\037\086\004\071\195\134\107\130\106\210\145\145\128\085\239\038\001\079\188\154\197\164\244\148\038\159\018\006\109\244\177\148\036\048\017\002\025\136\140\211\154\113\003\015\126\139\216\154\177\049\034\234\050\153\061\045\205\132\217\154\192\233\168\145\144\071\070\192\125\074\254\034\163\096\153\051\104\163\015\099\184\006\215\114\100\180\081\225\074\084\092\066\141\155\221\084\194\005\026\091\212\054\026\108\077\064\202\225\072\208\083\242\231\025\005\197\140\194\007\077\015\223\159\025\180\209\135\049\150\145\133\038\077\069\054\069\073\084\092\005\182\182\040\220\016\177\085\105\120\092\027\016\013\105\192\169\007\171\030\019\142\201\255\246\251\039\253\248\243\139\065\027\125\024\227\200\152\197\124\015\238\237\175\021\195\063\244\045\130\247\012\188\244\065\196\174\187\083\106\107\067\019\013\139\140\087\127\087\066\087\006\198\112\013\174\197\061\135\090\033\034\174\001\059\040\188\129\067\196\254\168\062\132\135\180\132\162\140\122\128\149\127\042\161\129\163\098\153\243\181\109\122\106\069\184\034\226\018\106\204\187\039\017\049\052\029\017\146\154\006\164\155\154\164\088\015\072\183\088\203\246\117\064\186\219\087\121\161\027\138\163\023\058\057\226\024\140\227\035\014\057\244\027\132\158\067\063\057\006\127\111\206\031\131\203\135\161\119\227\194\135\033\249\084\250\230\092\255\169\084\126\030\248\223\019\255\015\063\015\200\239\052\067\253\078\243\023\091\144\057\011\015\200\150\129\000\000\000\000\073\069\078\068\174\066\096\130",
     waitChip="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\098\000\000\000\024\008\006\000\000\000\001\028\040\169\000\000\002\135\073\068\065\084\120\156\237\154\091\110\218\064\020\134\217\069\048\190\098\108\227\025\023\082\080\098\043\085\100\175\160\079\085\151\192\099\055\192\126\120\233\018\202\114\042\177\135\074\072\167\250\199\099\199\056\198\016\181\141\145\122\030\126\105\152\139\037\206\055\231\050\099\143\242\084\140\206\169\200\100\084\100\114\091\100\114\095\100\242\080\100\242\088\100\146\206\041\079\005\235\069\199\060\021\135\060\021\251\060\021\219\060\021\081\159\173\251\000\236\158\031\099\090\037\062\137\192\166\153\107\144\103\143\201\179\239\078\101\221\145\219\146\003\153\255\183\096\007\223\049\040\158\089\244\049\153\210\243\067\012\056\187\115\064\186\032\108\176\243\151\194\171\141\061\181\199\165\156\150\116\127\023\016\134\241\026\204\034\246\042\079\217\244\130\064\024\250\180\158\083\228\155\047\000\156\049\249\206\152\102\110\169\192\053\148\170\223\126\003\010\214\048\140\126\133\211\009\061\173\035\210\225\234\053\008\120\002\032\148\033\168\132\080\001\008\060\131\194\169\065\017\228\107\077\203\062\140\213\064\024\198\085\066\200\210\048\054\109\016\200\009\199\166\039\192\176\216\249\048\246\220\159\144\152\077\072\006\038\201\080\043\048\085\031\198\020\016\215\056\015\227\006\254\252\173\009\158\161\195\084\084\131\064\098\086\057\193\058\133\128\093\031\003\064\104\210\034\178\104\057\183\232\062\046\133\054\250\048\134\057\081\027\006\123\197\069\233\156\177\171\064\068\168\142\096\056\229\013\058\028\133\026\066\018\154\202\232\043\105\211\067\226\208\227\135\082\104\163\015\099\137\134\129\053\088\139\103\176\087\092\022\236\162\171\169\104\148\103\098\139\018\245\196\027\188\050\028\073\013\097\045\109\074\023\046\061\221\123\244\237\235\082\009\109\244\173\053\012\204\197\026\172\101\175\184\094\040\109\145\184\017\150\246\113\096\213\185\161\242\006\196\127\132\158\149\134\000\227\255\252\254\153\126\253\248\162\132\054\250\048\134\057\152\043\154\094\209\202\021\012\162\091\056\103\224\208\007\016\135\186\082\210\097\009\241\030\201\024\059\029\033\008\187\191\009\161\009\003\099\152\163\188\034\048\213\218\174\240\196\032\186\133\010\010\039\112\128\056\054\243\131\074\210\190\161\066\013\146\050\242\001\118\126\027\066\037\140\097\014\230\098\013\214\226\025\012\226\058\193\054\168\158\024\196\013\129\224\208\052\160\154\161\137\147\245\128\170\147\053\151\175\195\170\046\095\249\064\055\156\078\015\116\124\197\049\152\218\087\028\124\233\055\128\058\047\253\248\026\252\125\213\119\013\206\047\134\222\073\023\095\012\241\171\210\127\171\055\189\042\229\143\007\254\174\225\255\232\227\001\254\156\102\152\207\105\126\003\238\072\074\077\137\042\109\115\000\000\000\000\073\069\078\068\174\066\096\130",
     offChip="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\098\000\000\000\024\008\006\000\000\000\001\028\040\169\000\000\002\046\073\068\065\084\120\156\237\154\075\110\234\048\020\134\187\141\002\033\064\026\231\050\040\197\222\067\187\019\054\193\184\131\059\236\224\110\129\085\116\063\093\005\146\171\207\143\226\068\036\161\234\195\072\247\012\126\201\216\014\082\254\207\231\028\199\201\141\214\230\102\064\074\107\179\215\218\188\106\109\222\140\049\071\099\140\141\210\090\052\160\035\158\005\239\246\193\203\094\175\135\000\028\182\219\173\109\154\063\118\185\092\218\162\040\236\116\058\253\208\100\018\053\025\213\237\237\255\039\238\123\054\155\217\197\098\105\155\166\177\015\015\091\224\028\250\128\156\131\176\131\102\093\171\150\241\039\205\130\166\029\048\002\099\012\076\093\215\049\082\118\099\032\246\155\205\198\150\101\233\086\123\052\025\178\094\133\139\012\068\059\246\183\163\068\064\012\105\062\159\219\251\251\141\013\233\234\044\136\029\016\048\057\066\136\070\211\199\031\120\149\065\254\183\135\114\002\034\048\198\133\087\001\198\174\011\130\188\117\076\035\033\005\064\127\089\046\092\190\163\094\032\218\244\049\150\002\017\024\151\009\207\066\154\082\041\136\003\053\001\163\206\065\192\248\213\106\101\171\170\178\085\117\023\084\185\062\198\206\195\016\016\099\010\053\227\016\065\040\118\071\221\154\144\066\192\116\046\082\074\185\029\000\162\077\031\099\041\140\118\205\016\016\067\194\143\176\155\082\174\064\179\069\237\070\067\027\130\114\219\216\245\122\109\031\031\159\156\104\211\199\088\010\067\162\226\115\098\081\195\000\016\175\152\152\214\006\031\013\011\151\122\088\245\024\142\249\207\207\127\237\203\203\063\039\218\244\121\024\181\155\203\053\105\084\244\213\138\220\055\127\077\162\214\194\000\016\111\237\157\146\175\013\076\096\165\147\130\088\253\041\132\020\006\099\204\097\046\215\120\016\133\128\184\080\044\090\024\000\226\120\170\015\177\072\199\180\116\231\066\135\149\223\133\016\229\163\162\113\115\185\134\107\253\083\120\127\122\202\125\243\215\036\252\128\129\128\184\034\016\146\154\050\042\077\077\082\172\051\042\045\214\178\125\205\168\116\251\042\015\116\153\212\125\160\147\035\142\076\234\030\113\200\161\095\006\245\029\250\201\049\248\047\106\232\024\092\094\012\253\146\046\121\049\036\175\074\127\080\159\125\085\042\031\015\124\163\241\095\253\120\064\062\167\201\240\057\205\059\045\170\016\155\107\226\116\189\000\000\000\000\073\069\078\068\174\066\096\130",
@@ -6107,6 +6388,10 @@ local function sprite(key,x,y,w,h,z)
         list[i]=d
     end
     shownSprites[key]=i
+    if list.scale~=scale then
+        for _,item in ipairs(list) do item.Size=Vector2.new(round(w*scale),round(h*scale)) end
+        list.scale=scale
+    end
     d.Position=point(x,y)
     d.ZIndex=z
     d.Visible=true
@@ -6265,6 +6550,8 @@ local pages={
     {"button","Scan for always fast vault",false},
 }},
 {{"ESP",
+    {"toggle","Survivor ESP",false},
+    {"dropdown","Survivor style","Outline",{"Outline","Frost","Pulse"}},
     {"toggle","Generator ESP",true},
     {"toggle","Hide completed generators",false},
     {"toggle","Kicked generator color",true},
@@ -6296,17 +6583,12 @@ local pages={
     {"color","Bear trap",{255, 70, 70}},
     {"color","Cure zombie",{120, 255, 120}},
     {"color","Gift",{0, 255, 0}},
-    {"color","Enemy dagger start",{170, 120, 255}},
-    {"color","Enemy dagger end",{255, 80, 80}},
-    {"color","React parry range",{255, 255, 255}},
 }}}
 
 pages[1][1][1]="General"
 local names={"Main","Visual","Colors","Fun","Settings"}
-local lock={"toggle","Lock window",false}
 local waves={"toggle","Smoke effect",true}
 local avatarSwitch={"toggle","Show avatar",true}
-local shortcuts={"toggle","Show F1 badge",true}
 local hotkeys={
     {"keybind","Show / hide","F1"},
     {"keybind","Keyboard cursor","F2"},
@@ -6342,7 +6624,7 @@ local colors=pages[2][3]
 local tabs={
     pages[1],
     {pages[2][1],pages[2][2]},
-    {part(colors,"Map objects",2,7),part(colors,"Other colors",8,12)},
+    {part(colors,"Map objects",2,7),part(colors,"Other colors",8,#colors)},
     {
         {"Parry notification",
             {"toggle","Parry notification",true},
@@ -6354,24 +6636,26 @@ local tabs={
             {"toggle","China hat",false},
             {"toggle","Trails",false}},
         {"Parry particles",
-            {"dropdown","Parry burst","Sparks",{"Off","Sparks","Shards","Nova"}},
+            {"toggle","Parry particles",true},
+            {"dropdown","Parry burst","Sparks",{"Sparks","Shards","Nova"}},
             {"button","Preview burst"}},
         {"Shared settings",
             {"slider","Effect duration",0,0,5,.05},
             {"slider","Effect transparency",-1,-1,100,1}},
     },
-    {{"Interface",lock,glass,waves,avatarSwitch,shortcuts,{"toggle","FOV changer",false},{"slider","Camera FOV",90,40,120,1},{"button","Reset settings"}},{"Shortcuts",hotkeys[1],hotkeys[2],hotkeys[3],{"hint","Cancel","Esc"}}}
+    {{"Interface",glass,waves,avatarSwitch,{"toggle","Startup logo",true},{"toggle","FOV changer",false},{"slider","Camera FOV",90,40,120,1},{"button","Reset settings"}},{"Shortcuts",hotkeys[1],hotkeys[2],hotkeys[3]}}
 }
 if type(beep)=="function" or (type(writefile)=="function" and (type(playsound)=="function" or type(play_sound)=="function")) then
     table.insert(tabs[4][1],#tabs[4][1],{"toggle","Parry sound",true})
 end
 local short={
+    ["Survivor style"]="Style",
     ["Parry notification"]="Enabled",
     ["Parry effect"]="Effect",
-    ["Parry burst"]="Burst style",
+    ["Parry particles"]="Enabled",
+    ["Parry burst"]="Effect",
     ["Effect duration"]="Duration",
     ["Effect transparency"]="Transparency",
-    ["Show F1 badge"]="Show key badge",
     ["Scan for always fast vault"]="Fast vault scan",
     ["Auto crouch (against Abysswalker)"]="Auto crouch (Abyss)",
     ["Auto drop pallet on killer"]="Auto drop pallet",
@@ -6401,7 +6685,7 @@ local short={
     ["Pistol only"]="Pistol filter",
     ["Show items"]="Show player items",
     ["Show / hide"]="Toggle menu",
-    ["Cancel"]="Cancel binding",
+
     ["Keyboard cursor"]="Cursor mode",
     ["Always fast vault"]="Fast vault",
     ["Camera FOV"]="Field of view",
@@ -6468,12 +6752,21 @@ local function restoreValue(r,v)
             r[3]=min(r[5],r[4]+round((n-r[4])/r[6])*r[6])
         end
     elseif r[1]=="dropdown" then
-        if r.icons then r[3]=cfg.iconSelection(r,v) return end
+        if r.icons then
+            local choice=cfg.iconSelection(r,v)
+            if choice~="Off" or v=="Off" then r[3]=choice end
+            return
+        end
         for _,option in ipairs(r[4]) do if option==v then r[3]=v end end
     elseif r[1]=="keybind" then
-        local old=tonumber(v:match("^VK (%d+)$"))
-        if old and old<=254 then v=keyLabel(old) end
-        if keyCodes[v] or v=="End" or v=="None" or v:match("^[A-Z0-9]$") or v:match("^F%d%d?$") or v:match("^Mouse %d$") or v:match("^VK %d%d?%d?$") then r[3]=v end
+        local vk=tonumber(v:match("^VK (%d+)$"))
+        local fn=tonumber(v:match("^F(%d+)$"))
+        if vk and vk>=2 and vk<=254 and vk~=8 and vk~=27 then
+            r[3]=keyLabel(vk)
+        elseif keyCodes[v] or v=="End" or v=="None" or v:match("^[A-Z0-9]$")
+            or (fn and fn>=1 and fn<=24) or v:match("^Mouse [1-5]$") then
+            r[3]=v
+        end
     elseif r[1]=="color" then
         local channels={}
         for part in v:gmatch("[^,]+") do
@@ -6504,6 +6797,11 @@ local function loadConfig()
     if type(data)~="string" or data:sub(1,9)~="ROPE-UI-1" then return end
     local values={}
     for k,v in data:gmatch("([^=\r\n]+)=([^\r\n]+)") do values[k]=v end
+    values["Settings.Startup logo"]=values["Settings.Startup logo"] or values["Settings.Startup animation"]
+    if values["Fun.Parry burst"]=="Off" then
+        values["Fun.Parry particles"]=values["Fun.Parry particles"] or "false"
+        values["Fun.Parry burst"]="Sparks"
+    end
     for _,r in ipairs(cfg.rows) do
         if r.key=="Main.Spear trajectory" then
             values[r.key]=values[r.key] or values["Visual.Veil dagger trajectory"] or values["Visual.Veil spear trajectory"]
@@ -6517,7 +6815,7 @@ local function loadConfig()
     end
     if values.Position then
         local a,b=values.Position:match("^(%d+),(%d+)$")
-        if a and b then cfg.x,cfg.y=tonumber(a),tonumber(b) positionWindow() end
+        if a and b and #a<=7 and #b<=7 then cfg.x,cfg.y=tonumber(a),tonumber(b) positionWindow() end
     end
     cfg.last=snapshot()
 end
@@ -6533,8 +6831,10 @@ local function saveConfig()
     end)
     if not ok or err==false then
         cfg.retry=true
+        cfg.delay=min(30,(cfg.delay or 1)*2)
+        cfg.nextTry=tick()+cfg.delay
         if not cfg.warned then print("[ROPE Menu] Could not write "..cfg.file) cfg.warned=true end
-    else cfg.retry=false cfg.warned=false end
+    else cfg.retry=false cfg.warned=false cfg.delay=nil cfg.nextTry=nil end
 end
 if isfile and readfile and writefile then
     local ok=pcall(loadConfig)
@@ -6583,6 +6883,7 @@ function district.assignKey(row,k)
             if row==hotkeys[1] or row==hotkeys[2] or row==hotkeys[3] then
                 r[3]=row[3]
             else
+                cfg.keyError=label.." already used by "..(short[r[2]] or r[2])
                 print("[ROPE] Key in use: "..r[2])
                 return false
             end
@@ -6590,10 +6891,12 @@ function district.assignKey(row,k)
     end
     local conflict=district.parryConflict(row,label)
     if conflict then
+        cfg.keyError=label.." already used by "..(short[conflict] or conflict)
         print("[ROPE] Key in use: "..conflict)
         return false
     end
     row[3]=label
+    cfg.keyError=nil
     cfg.pending=true
     district.blockKey=k
     return true
@@ -6643,8 +6946,6 @@ function district:destroy()
     stopped=true
 end
 function district:sync()
-    if self.lastCrouch~=self.CrouchStatus then self.lastCrouch=self.CrouchStatus dirty=true end
-    if self.lastStatus~=self.ParryStatus then self.lastStatus=self.ParryStatus dirty=true end
     if self.blockKey and not iskeypressed(self.blockKey) then self.blockKey=nil end
     self.Listening=waiting~=nil or focus or self.blockKey~=nil
     for _,binding in ipairs(self.bindings) do
@@ -6819,7 +7120,7 @@ local function area(x,y,w,h,fn)
     return hover==i
 end
 local function icon(i,x,y,c)
-    if i==3 or i==4 or i==5 or i==7 then
+    if i==1 or i==3 or i==4 or i==5 or i==7 then
         local key="nav"..i.."_"..c
         if sprite(key,x-10,y-10,20,20,9) then return end
     end
@@ -6882,6 +7183,26 @@ local function switch(x,y,on)
     capsule(x+9,y,9,19,c,18,7)
     capsule(x+(on and 28 or 9),y,6,0,on and 250 or 131,c,8)
 end
+function cfg.resetAll()
+    local undo={x=cfg.x,y=cfg.y,values={}}
+    for _,r in ipairs(cfg.rows) do
+        undo.values[r]=r[3]
+        r[3]=r.initial
+    end
+    cfg.undo=undo
+    cfg.x,cfg.y=nil,nil
+    positionWindow()
+    cfg.pending=true
+end
+function cfg.undoReset()
+    local undo=cfg.undo
+    if not undo then return end
+    for r,value in pairs(undo.values) do r[3]=value end
+    if not cfg.x then cfg.x,cfg.y=undo.x,undo.y end
+    cfg.undo=nil
+    cfg.pending=true
+    positionWindow()
+end
 local function control(r,x,y)
     local kind,name,v=r[1],short[r[2]] or r[2],r[3]
     local hot=area(x,y-17,228,35,function()
@@ -6893,7 +7214,7 @@ local function control(r,x,y)
                 if r==glass and a>=x+226 then t=1 end
                 r[3]=min(r[5],r[4]+round(t*(r[5]-r[4])/r[6])*r[6])
             end
-        elseif kind=="keybind" then waiting=r
+        elseif kind=="keybind" then waiting=r cfg.keyError=nil
         elseif kind=="dropdown" then popup={r,x,y}
         elseif kind=="color" then
             chosen=r pickX=x+14 pickY=y>408 and y-215 or y+19
@@ -6905,13 +7226,10 @@ local function control(r,x,y)
             if district.previewBurst then district.previewBurst() end
         elseif kind=="button" and name=="Preview effect" then
             if district.previewParry then district.previewParry() end
-        elseif kind=="button" and name=="Reset settings" then
+        elseif kind=="button" and r[2]=="Reset settings" then
             if cfg.confirmReset~=r then cfg.confirmReset=r return end
             cfg.confirmReset=nil
-            for _,tab in ipairs(tabs) do for _,g in ipairs(tab) do
-                for i=2,#g do g[i][3]=g[i].initial end
-            end end
-            cfg.x,cfg.y=nil,nil positionWindow()
+            cfg.resetAll()
         end
     end)
     targets[#targets].owner=r
@@ -7020,33 +7338,33 @@ do
         return g
     end
     cfg.views={
-        {title="Gameplay",icon=6,section="PLAY",sub="Survivor actions, movement and parry timing",
-            {card("Automatic actions",{"Auto skill check","Auto drop pallet on killer","Auto crouch (against Abysswalker)"},"crouch"),
+        {title="Gameplay",icon=6,section="PLAY",
+            {card("Automatic actions",{"Auto skill check","Auto drop pallet on killer","Auto crouch (against Abysswalker)"}),
              card("Fast vault",{"Always fast vault","Approach angle","Scan for always fast vault"},"Scan as a survivor during a round.")},
-            {card("React parry",{"React parry","Parry bind","Visualize react parry","Range (studs)","Killer prediction (s)","Humanize (max ms)"},"parry"),
+            {card("React parry",{"React parry","Visualize react parry","Parry bind","Range (studs)","Killer prediction (s)","Humanize (max ms)"}),
              card("Moonwalk",{"Moonwalk","Moonwalk mode","Moonwalk bind"})}},
-        {title="Killer",icon=1,sub="Veil spears and chase visibility",
+        {title="Killer",icon=1,
             {card("Veil",{"Veil aimbot","Aimbot key (hold)","Aimbot FOV (degrees)","Spear trajectory"},"Hold the aim key to track a target.")},
             {card("Chase",{"Chase marker","Hide flashlight blind"},"Marker follows one survivor.")}},
-        {title="Visual",icon=3,section="DISPLAY",sub="Map objects, highlights and player information",
-            {card("Generators",{"Generator ESP","Hide completed generators","Kicked generator color"}),
-             card("Map objects",{"Pallet ESP","Window ESP","Bear trap ESP","Cure zombie skeleton ESP","Gift ESP"},"Icons and shimmer use New ESP.")},
-            {card("ESP appearance",{"ESP style","Highlight render distance","ESP icons","Highlight fill","Highlight outline","Shimmer"}),
-             card("HUD & items",{"Info HUD","Show items","Dagger only","Pistol only"},"Turn off both filters for all items.")}},
-        {title="Colors",icon=4,sub="Object colors for Old ESP and ability indicators",
-            {card("Generators",{"Generator","Completed generator","Kicked generator"}),
-             card("Abilities",{"Enemy dagger start","Enemy dagger end","React parry range"})},
-            {card("Map objects",{"Pallet","Window","Bear trap","Cure zombie","Gift"},"New ESP uses monochrome colors.")}},
-        {title="Fun",icon=7,section="PERSONAL",sub="Character effects and successful parries",
+        {title="Visual",icon=3,section="DISPLAY",
+            {card("Survivors",{"Survivor ESP","Survivor style"}),
+             card("Generators",{"Generator ESP","Hide completed generators","Kicked generator color"}),
+             card("Map objects",{"Pallet ESP","Window ESP","Bear trap ESP","Cure zombie skeleton ESP","Gift ESP"} )},
+            {card("ESP appearance",{"ESP style","ESP icons","Shimmer","Highlight render distance","Highlight outline","Highlight fill"}),
+             card("HUD & items",{"Info HUD","Show items","Dagger only","Pistol only"})}},
+        {title="Colors",icon=4,
+            {card("Generators",{"Generator","Completed generator","Kicked generator"})},
+            {card("Map objects",{"Pallet","Window","Bear trap","Cure zombie","Gift"})}},
+        {title="Fun",icon=7,section="PERSONAL",
             {card("Parry notification",{"Parry notification","Parry effect","Parry sound","Preview effect"}),
-             card("Parry particles",{"Parry burst","Preview burst"})},
+             card("Parry particles",{"Parry particles","Parry burst","Preview burst"})},
             {card("Character",{"Catboy","Fire hands","China hat","Trails"}),
              card("Effect settings",{"Effect duration","Effect transparency"})}},
-        {title="Settings",icon=5,sub="Menu, camera and keyboard shortcuts",
-            {card("Interface",{"Lock window","Transparency","Smoke effect","Show avatar","Show F1 badge"}),
+        {title="Settings",icon=5,
+            {card("Interface",{"Transparency","Smoke effect","Show avatar","Startup logo"}),
              card("Camera",{"FOV changer","Camera FOV"})},
-            {card("Shortcuts",{"Show / hide","Keyboard cursor","Unload","Cancel"},"Click a key, then press a new one."),
-             card("Reset",{"Reset settings"},"Restores all tabs to defaults.")}}
+            {card("Shortcuts",{"Show / hide","Keyboard cursor","Unload"}),
+             card("Reset",{"Reset settings"})}}
     }
     cfg.index={}
     for k,view in ipairs(cfg.views) do
@@ -7070,26 +7388,63 @@ function cfg.go(k,item)
     if item then item.group.closed=false end
 end
 
-function cfg.status(a,y,crouch)
-    local state=district.ParryStatus or "off"
-    local label=({off="Off",waiting="Waiting",dagger="Equip dagger",missing="No arm",ready="Ready",error="Error",paused="Input busy"})[state]
-    local live=state=="ready"
-    if crouch then
-        label=district.CrouchStatus or "Off"
-        live=label=="Ready" or label=="Crouched"
-        state=label=="Off" and "off" or "waiting"
-        area(a,y-16,228,32,function() if district.testCrouch then district.testCrouch() end end)
+-- Only change visibility. Stored values and key bindings remain active.
+function cfg.blocker(r)
+    local rule=cfg.rules[r[2]]
+    return rule and rule() or nil
+end
+do
+    local rows=district.rows
+    local rules={}
+    cfg.rules=rules
+    local function needs(key,children)
+        local function check()
+            if not rows[key][3] then return key end
+        end
+        for _,name in ipairs(children) do rules[name]=check end
     end
-    txt(a,y-9,crouch and "Test crouch" or "Status",173,10,14)
-    local badge=live and "liveChip" or state=="off" and "offChip" or "waitChip"
-    if not sprite(badge,a+106,y-15,122,30,7) then
-        panel(a+106,y-15,122,30,25,6)
-        dot(a+122,y,4,live and rgb(102,226,163) or 160,9)
+    needs("Survivor ESP",{"Survivor style"})
+    needs("React parry",{"Parry bind","Visualize react parry","Range (studs)","Killer prediction (s)","Humanize (max ms)"})
+    needs("Always fast vault",{"Approach angle","Scan for always fast vault"})
+    needs("Moonwalk",{"Moonwalk mode"})
+    rules["Moonwalk bind"]=function()
+        if not rows.Moonwalk[3] then return "Moonwalk" end
+        if rows["Moonwalk mode"][3]~="Legit" then return "Moonwalk mode" end
     end
-    txt(a+137,y-9,label or "Waiting",226,10,crouch and 13 or 14,true)
+    needs("Veil aimbot",{"Aimbot key (hold)","Aimbot FOV (degrees)"})
+    needs("Show items",{"Dagger only","Pistol only"})
+    needs("Generator ESP",{"Kicked generator color","Generator","Completed generator"})
+    rules["Hide completed generators"]=function()
+        if not rows["Generator ESP"][3] and not rows["Info HUD"][3] then return "Generator ESP" end
+    end
+    rules["Kicked generator"]=function()
+        if not rows["Generator ESP"][3] then return "Generator ESP" end
+        if not rows["Kicked generator color"][3] then return "Kicked generator color" end
+    end
+    for _,key in ipairs({"Pallet","Window","Gift","Bear trap"}) do needs(key.." ESP",{key}) end
+    needs("Cure zombie skeleton ESP",{"Cure zombie"})
+    rules["ESP icons"]=function()
+        if rows["ESP style"][3]~="New" then return "ESP style" end
+    end
+    rules.Shimmer=function()
+        if rows["ESP style"][3]~="New" then return "ESP style" end
+        if not rows["Highlight fill"][3] and not rows["Highlight outline"][3] then return "Highlight fill" end
+    end
+    needs("FOV changer",{"Camera FOV"})
+    needs("Parry notification",{"Parry effect","Preview effect","Parry sound"})
+    needs("Parry particles",{"Parry burst","Preview burst"})
+    rules["Effect duration"]=function()
+        if not rows["Parry notification"][3] and not rows["Parry particles"][3] then return "Parry notification" end
+    end
+    rules["Effect transparency"]=rules["Effect duration"]
+    cfg.hintFor={["Fast vault"]="Always fast vault",Veil="Veil aimbot",Chase="Chase marker",
+        ["HUD & items"]="Show items",["Map objects"]="ESP style"}
+    cfg.byName={}
+    for _,item in ipairs(cfg.index) do cfg.byName[item.row[2]]=item end
 end
 
 function cfg.drawCards(view)
+    local any=false
     for col,column in ipairs(view) do
         local a=col==1 and 309 or 592
         local top=86
@@ -7100,16 +7455,22 @@ function cfg.drawCards(view)
         end
         local gap=min(45,floor((544-extra-14*(#column-1))/count))
         for _,g in ipairs(column) do
-            local height=g.closed and 45 or 54+#g*gap+(g.footer and 43 or 0)
+            local shown={}
+            for _,r in ipairs(g) do
+                if not cfg.blocker(r) then shown[#shown+1]=r end
+            end
+            if #shown==0 then continue end
+            any=true
+            local parent=cfg.hintFor[g.title]
+            local footer=g.footer or (g.title=="Reset" and cfg.undo and "Undo last reset")
+            if parent and (not district.rows[parent][3] or (parent=="ESP style" and district.rows[parent][3]~="New")) then footer=nil end
+            local height=g.closed and 45 or 54+#shown*gap+(footer and 43 or 0)
             panel(a-21,top,270,height,18,4)
             local hot=area(a-20,top,268,43,function() g.closed=not g.closed end)
             txt(a,top+12,g.title,hot and 255 or 233,10,17,true)
-            local c=hot and 240 or 135
-            box(a+216,top+22,10,1,c,8)
-            if g.closed then box(a+220,top+18,1,9,c,8)
-            else
+            if not g.closed then
                 box(a,top+43,228,1,39,6)
-                for i,r in ipairs(g) do
+                for i,r in ipairs(shown) do
                     local y=top+48+floor((i-.5)*gap)
                     if cfg.selected==r then
                         soft(a-9,y-17,246,34,32,5)
@@ -7117,16 +7478,20 @@ function cfg.drawCards(view)
                     end
                     control(r,a,y)
                 end
-                if g.footer then
+                if footer then
                     local y=top+height-25
                     box(a,y-22,228,1,39,6)
-                    if g.footer=="parry" or g.footer=="crouch" then cfg.status(a,y,g.footer=="crouch")
-                    else txt(a,y-7,g.footer,155,10,13) end
+                    if g.title=="Reset" and cfg.undo then
+                        local hot=area(a,y-17,228,34,function() cfg.undoReset() end)
+                        txt(a,y-8,"Undo last reset",hot and 255 or 226,10,15,true)
+                        txt(a+172,y-7,"Session",147,10,13)
+                    else txt(a,y-7,footer,155,10,13) end
                 end
             end
             top+=height+14
         end
     end
+    if not any then txt(300,106,"Enable an ESP object to edit its color.",171,10,15) end
 end
 
 function cfg.search()
@@ -7140,15 +7505,25 @@ function cfg.search()
         if match then results[#results+1]=item end
     end
     panel(288,86,553,544,18,4)
+    cfg.offset=min(cfg.offset,max(0,floor((#results-1)/9)*9))
+    cfg.firstResult=nil
     if #results==0 then txt(310,109,"No matching settings",180,10,16) return end
     for i=1,9 do
         local item=results[cfg.offset+i]
         if not item then break end
         local y=96+(i-1)*53
-        local hot=area(299,y,531,52,function() cfg.go(item.page,item) end)
+        local key=cfg.blocker(item.row)
+        local target=key and cfg.byName[key] or item
+        if i==1 then cfg.firstResult=target end
+        local hot=area(299,y,531,52,function() cfg.go(target.page,target) end)
         if hot then soft(299,y,531,52,32,6) end
         txt(311,y+5,item.row[2],235,10,16,true)
-        txt(311,y+26,cfg.views[item.page].title.."  /  "..item.group.title,162,10,13)
+        local path=cfg.views[target.page].title.."  /  "..target.group.title
+        if key then
+            local note=({["Moonwalk mode"]="Select Legit",["ESP style"]="Select New",["Parry particles"]="Enable particles"})[key]
+            path=path.."  /  "..(note or "Enable "..(short[key] or key))
+        end
+        txt(311,y+26,path,162,10,13)
         line(806,y+21,811,y+26,170,9) line(811,y+26,806,y+31,170,9)
     end
     box(310,577,508,1,39,6)
@@ -7172,8 +7547,12 @@ local function draw()
     drawBadges()
     txt(204,11,"R O P E",225,10,16,true)
     panel(21,58,231,36,19,4)
-    circle(39,75,5,164,9) line(43,79,47,83,164,9)
-    txt(55,67,query..(focus and "|" or (query=="" and "Search all settings" or "")),focus and 230 or 163)
+    local lens=focus and 245 or 185
+    if not sprite("lens"..lens,30,66,20,20,9) then
+        circle(38,74,6,lens,9)
+        line(43,79,48,84,lens,9,1.5)
+    end
+    txt(57,67,query..(focus and "|" or (query=="" and "Search all settings" or "")),focus and 230 or 163)
     area(21,58,231,36,function() focus=true end)
     local view=cfg.views[page]
     if query~="" then
@@ -7181,15 +7560,14 @@ local function draw()
         local c=hot and 250 or 174
         line(231,71,239,79,c,10) line(231,79,239,71,c,10)
     end
-    txt(298,12,query~="" and "Search" or view.title,241,10,21,true)
-    txt(299,40,query~="" and "Choose a result to open its section" or view.sub,159,10,14)
+    local message
+    if waiting then
+        local core=waiting==hotkeys[1] or waiting==hotkeys[2] or waiting==hotkeys[3]
+        message=cfg.keyError or (core and "Press a key   /   Backspace resets   /   Esc cancels" or "Press a key   /   Backspace clears   /   Esc cancels")
+    elseif cfg.retry then message="Settings not saved. Retrying automatically." end
+    txt(298,message and 12 or 23,query~="" and "Search" or view.title,241,10,21,true)
+    if message then txt(299,40,message,217,10,14) end
 
-    if shortcuts[3] then
-        local label=hotkeys[1][3]
-        local w=max(42,18+#label*9)
-        panel(800-w,20,w,31,22,4)
-        txt(800-w/2-#label*4,27,label,222,10,15,true)
-    end
     if not sprite("move",812,24,24,24,9) then
         local cx,cy=round(824*scale),round(36*scale)
         for k=-1,1,2 do
@@ -7220,7 +7598,9 @@ local function draw()
     end
     box(24,511,226,1,39,5)
     profile()
-    if query=="" then cfg.drawCards(view) else cfg.search() end
+    if query=="" then
+        cfg.drawCards(view)
+    else cfg.search() end
     if popup then
         local first,owner=#targets,popup=="color" and chosen or popup[1]
         area(0,0,856,644,function()
@@ -7261,7 +7641,7 @@ local function draw()
 end
 local function render()
     targets,used,shownSprites={},{},{}
-    if visible then draw() end
+    if visible and not cfg.intro then draw() end
     for kind,list in pairs(all) do
         for i=(used[kind] or 0)+1,#list do list[i].Visible=false end
     end
@@ -7319,32 +7699,89 @@ local function startDrag(mx,my)
         end
     end
 end
+-- One embedded still image, released before the menu opens.
+function cfg.closeIntro()
+    local f=cfg.intro
+    if not f then return end
+    cfg.intro=nil
+    dirty=true
+    pcall(function() f.object.Visible=false end)
+    pcall(function() f.object:Remove() end)
+end
+
+function cfg.startLogo()
+    local held=leftPressed()
+    local o=Drawing.new("Image")
+    cfg.intro={object=o,held=held}
+    o.Visible=false
+    o.Color=color(255)
+    o.Data="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\112\000\000\000\160\008\006\000\000\000\212\222\232\100\000\000\015\058\073\068\065\084\120\156\237\093\089\104\084\073\020\245\123\126\107\126\020\065\191\020\065\081\028\193\029\069\016\197\093\193\005\087\092\112\251\208\040\162\168\040\184\004\081\212\081\193\037\110\040\249\112\013\238\146\184\027\092\016\227\138\182\040\162\033\098\052\070\020\197\022\004\161\134\083\212\109\202\151\170\215\157\076\186\223\171\238\123\160\063\038\211\190\126\245\238\171\123\207\185\247\086\085\139\022\012\006\131\193\096\048\024\140\120\064\008\209\065\008\081\042\132\168\018\066\036\132\016\229\066\136\190\081\223\023\035\003\008\033\102\011\033\100\155\054\109\228\208\161\067\229\232\209\163\101\187\118\237\036\254\038\132\040\137\250\254\024\033\208\051\079\014\024\048\064\214\212\212\072\160\174\174\078\086\084\084\040\067\106\035\078\142\250\062\025\014\192\109\098\230\213\214\214\074\019\159\063\127\150\167\078\157\146\061\122\244\128\001\019\081\223\039\195\001\196\060\184\077\027\096\192\249\243\231\171\089\024\245\125\050\028\128\113\224\042\093\006\092\180\104\017\185\209\127\162\190\087\134\005\108\064\207\065\006\252\246\237\155\138\123\108\064\207\064\006\252\240\225\131\220\183\111\159\060\119\238\092\202\144\108\064\015\016\116\161\207\158\061\075\025\242\200\145\035\108\192\184\195\021\003\097\200\210\210\082\054\096\220\193\036\198\115\048\137\241\028\076\098\060\007\147\024\207\193\036\198\115\048\137\241\028\076\098\060\007\147\024\207\193\036\198\115\048\137\241\028\076\098\060\007\147\024\207\193\036\198\115\048\137\241\028\076\098\060\007\147\024\207\193\036\198\115\048\137\241\028\076\098\060\007\147\024\207\032\132\248\075\008\081\036\132\168\212\075\201\212\250\135\171\087\175\202\119\239\222\113\012\140\051\180\241\042\181\065\100\171\086\173\200\056\169\079\235\214\173\213\074\037\024\014\235\034\140\021\074\108\192\168\161\103\158\156\052\105\146\252\244\233\147\252\245\235\151\124\245\234\149\060\127\254\188\220\188\121\179\156\061\123\182\236\213\171\151\213\176\066\136\164\158\177\197\066\136\191\163\030\075\065\130\102\223\195\135\015\173\186\143\144\129\097\171\133\016\109\162\030\079\193\001\051\008\070\184\120\241\162\124\252\248\177\250\052\006\063\127\254\148\171\087\175\038\035\150\070\061\158\130\131\118\127\013\220\099\207\158\061\229\180\105\211\228\202\149\043\229\225\195\135\149\097\131\162\158\000\162\211\169\083\039\229\082\163\030\079\193\065\008\241\047\012\214\189\123\119\185\113\227\070\185\112\225\066\057\124\248\112\050\072\131\015\214\201\019\161\217\189\123\183\210\134\151\047\095\150\189\123\247\230\069\159\185\006\136\007\030\122\183\110\221\228\199\143\031\027\204\044\164\210\110\221\186\037\143\030\061\042\215\174\093\043\167\076\153\162\012\237\032\052\248\148\071\061\166\130\002\100\000\030\060\102\221\151\047\095\026\021\247\064\104\048\243\118\236\216\033\007\013\026\068\006\172\140\122\076\005\005\176\070\060\120\184\191\153\051\103\042\183\072\049\239\206\157\059\013\068\124\152\065\199\142\029\075\070\028\020\245\184\010\010\154\254\187\092\162\164\237\070\076\066\019\052\238\239\223\191\229\182\109\219\232\251\179\163\030\083\193\000\187\046\225\161\247\237\219\087\222\191\127\095\197\188\187\119\239\202\019\039\078\164\180\094\255\254\253\101\251\246\237\173\134\165\012\013\140\059\120\240\096\250\251\152\168\199\085\048\192\142\075\120\232\016\231\097\192\012\051\009\077\113\113\177\114\185\016\242\109\219\182\013\026\150\051\050\185\002\025\240\210\165\075\050\145\072\056\117\094\058\227\190\121\243\070\142\031\063\158\012\088\020\245\184\010\006\148\007\053\101\129\233\022\205\152\247\242\229\203\080\067\226\005\208\179\177\042\234\113\021\012\104\067\059\060\120\184\196\016\183\248\071\134\006\140\211\020\242\200\210\084\085\085\145\248\103\003\230\010\066\136\122\024\235\222\189\123\206\152\103\018\154\033\067\134\056\051\052\198\044\230\124\104\046\064\026\016\179\169\049\034\030\248\241\227\135\124\242\228\073\074\200\047\094\188\088\118\233\210\133\012\200\091\081\230\002\186\144\171\210\104\069\069\069\202\037\110\221\186\053\109\226\218\133\247\239\223\171\107\105\035\114\089\041\023\048\043\241\097\034\222\022\243\144\125\009\186\221\165\075\151\178\022\204\021\244\166\174\073\136\244\147\039\079\202\007\015\030\200\202\202\074\185\103\207\158\148\206\011\019\241\065\198\138\124\170\033\230\121\091\230\108\067\008\177\002\015\123\231\206\157\105\221\035\008\013\197\060\124\127\249\242\229\169\202\132\133\177\114\077\048\023\032\017\127\224\192\001\229\254\154\010\098\172\048\046\082\114\236\066\115\004\236\121\141\135\109\186\200\206\157\059\167\138\181\235\215\175\079\137\248\076\219\044\032\059\244\181\202\162\030\095\222\131\018\217\208\111\163\070\141\082\085\120\131\069\134\086\227\231\206\157\155\202\210\160\119\148\072\013\244\164\254\046\139\249\108\131\026\120\143\031\063\254\199\044\130\033\208\094\008\066\003\017\015\157\055\111\222\060\057\110\220\056\101\224\144\106\188\057\155\171\057\169\157\069\080\035\019\012\146\105\209\150\128\246\066\202\210\160\138\065\066\126\226\196\137\065\066\195\237\021\217\000\181\081\224\131\180\024\098\028\012\210\028\064\062\052\096\068\046\238\054\039\116\246\037\209\161\067\007\057\097\194\004\245\144\225\030\207\156\057\035\203\203\203\229\205\155\055\149\065\177\136\229\197\139\023\106\118\214\215\215\103\108\096\124\143\090\043\244\041\047\073\206\202\052\035\200\117\150\149\149\169\084\025\088\167\057\027\209\027\003\003\192\168\200\170\160\077\226\224\193\131\202\184\248\092\187\118\077\025\248\233\211\167\202\200\048\048\186\217\096\056\228\071\031\061\122\036\071\140\024\161\174\183\110\221\058\217\178\101\075\118\165\205\005\202\188\096\230\145\238\003\097\065\254\115\216\176\097\178\079\159\062\161\012\020\004\005\049\019\006\158\049\099\070\202\192\072\175\145\129\087\173\090\165\072\014\074\078\087\174\092\073\029\016\194\186\176\025\128\188\039\142\211\113\145\150\219\183\111\171\165\099\056\177\133\042\235\250\083\162\079\045\171\074\151\055\165\244\026\100\197\215\175\095\213\245\186\118\237\138\191\215\195\125\071\253\012\188\005\137\246\237\219\183\091\141\247\246\237\091\245\176\049\131\180\033\138\067\174\245\151\038\066\069\020\235\096\116\232\067\136\127\243\005\129\075\053\186\213\254\205\237\168\243\004\250\129\215\195\173\065\002\004\129\191\093\184\112\065\030\059\118\076\029\053\215\024\017\078\233\184\253\251\247\135\094\219\088\079\216\033\187\163\205\067\208\218\135\027\055\110\056\169\063\102\095\083\022\109\234\214\252\122\184\073\092\199\053\187\177\044\091\191\028\220\185\221\024\152\196\197\006\058\078\110\211\166\077\105\093\103\200\111\140\193\191\005\097\113\021\129\153\208\052\017\072\042\131\202\099\022\184\030\044\012\216\177\099\071\074\127\053\137\104\128\228\224\119\112\173\176\023\069\255\078\130\009\077\006\160\100\053\022\095\218\240\250\245\235\063\206\002\252\063\051\131\102\058\200\012\174\107\003\018\221\208\134\220\059\154\033\072\054\216\220\026\200\197\217\179\103\085\108\106\046\177\077\073\130\045\091\182\088\009\205\247\239\223\205\211\063\089\086\132\129\100\195\222\189\123\173\179\001\244\222\032\046\201\230\096\135\154\237\086\131\208\224\250\054\032\131\179\107\215\046\150\021\233\128\056\131\052\089\216\076\200\198\131\164\023\103\217\178\101\234\119\092\051\095\039\011\146\092\114\178\128\030\226\161\067\135\156\177\040\155\174\140\092\055\234\137\097\179\080\187\110\158\133\038\072\180\247\235\215\207\218\231\066\108\048\155\100\130\200\211\172\089\179\172\241\023\247\005\113\079\213\016\022\247\006\040\189\133\045\067\108\192\172\048\233\124\022\239\163\020\051\204\117\031\096\170\006\129\226\086\252\022\025\204\190\186\186\058\101\060\196\039\253\230\079\206\226\189\064\086\168\089\134\223\229\089\152\001\210\205\190\128\104\207\218\236\051\238\167\052\076\220\243\044\012\000\020\222\053\251\106\106\106\130\162\061\235\157\211\058\079\170\196\061\126\063\131\089\088\184\140\148\152\231\233\211\167\157\179\207\168\054\228\044\161\076\137\116\204\052\027\158\063\127\110\206\194\194\101\164\097\186\047\138\217\103\220\087\232\044\100\093\104\084\003\092\089\151\235\215\175\043\003\070\085\206\161\089\136\005\052\054\004\178\051\141\174\134\120\015\024\005\085\241\100\050\217\224\225\144\238\051\152\103\206\087\013\209\044\068\172\179\233\066\220\055\238\113\224\192\129\133\151\035\165\030\207\013\027\054\088\223\238\128\238\139\172\221\029\149\251\048\093\136\098\176\081\147\044\156\094\082\162\234\181\181\181\013\030\010\053\021\229\066\247\101\112\159\041\093\136\251\114\121\010\221\000\149\117\137\019\011\144\107\194\066\019\215\091\109\228\060\035\127\040\120\217\016\135\209\087\106\003\098\117\148\174\062\231\160\005\154\193\029\038\164\102\119\129\086\137\200\221\018\185\123\176\097\023\091\054\164\078\254\047\079\011\019\238\208\087\070\143\103\108\136\001\008\023\226\049\238\047\136\130\018\246\216\210\049\076\058\224\065\064\032\199\173\112\074\009\007\120\006\027\002\146\098\069\212\247\155\053\192\197\192\213\216\018\197\036\220\167\078\157\074\015\034\086\139\075\040\225\110\019\246\068\188\116\220\174\142\250\094\179\002\034\047\211\167\079\183\190\197\212\034\031\215\088\066\177\027\219\149\216\000\050\099\156\012\147\127\100\134\246\055\195\210\230\032\072\020\027\045\242\177\219\061\151\246\233\134\135\176\037\031\080\165\000\153\209\249\209\252\219\245\009\029\100\200\188\216\152\028\145\023\202\106\068\125\175\046\208\024\108\100\134\024\116\220\199\208\036\208\219\187\100\201\018\171\251\169\168\168\048\201\075\108\243\138\148\191\069\011\162\043\012\196\217\139\052\025\228\062\109\235\028\136\000\024\085\135\216\086\185\169\123\000\050\199\150\153\065\039\121\094\186\209\076\220\167\078\071\197\126\155\015\202\143\218\122\072\243\210\141\210\238\130\011\022\044\112\186\079\044\243\242\069\067\145\150\117\037\226\193\070\013\055\234\063\027\165\184\129\245\237\046\247\137\086\190\056\106\063\023\048\187\048\203\108\110\020\091\060\251\016\207\051\006\050\042\112\057\182\154\026\006\011\003\066\032\251\224\062\009\112\163\208\171\182\253\184\169\066\161\069\189\255\235\010\081\081\192\050\102\027\080\247\067\208\247\237\109\037\175\130\013\247\108\064\187\133\145\081\138\069\062\183\073\032\249\176\102\205\154\006\131\068\018\056\032\222\189\137\023\020\215\097\036\091\082\030\114\194\168\168\248\043\039\232\077\181\165\159\168\097\087\103\241\189\219\171\019\238\017\110\210\150\215\133\107\245\209\179\052\000\173\189\179\013\146\228\131\110\155\240\110\083\029\026\155\077\078\208\203\169\165\145\119\099\075\001\111\041\006\225\114\051\006\091\139\189\124\008\034\172\052\070\225\129\214\049\070\125\175\077\006\232\054\078\153\182\001\129\222\088\109\228\093\156\160\248\062\103\206\028\235\248\160\111\141\234\132\023\242\232\015\208\000\109\130\151\170\015\134\254\243\146\169\129\097\067\015\218\170\019\240\048\198\102\065\222\189\160\169\094\018\091\123\058\197\008\221\058\225\109\001\020\117\075\196\112\091\140\071\108\052\066\068\228\189\061\141\006\037\176\109\221\092\180\069\150\239\065\158\136\140\109\059\020\026\163\183\137\109\170\096\219\090\016\208\067\226\245\224\052\232\037\069\188\011\130\090\068\244\075\026\187\014\131\180\160\172\189\045\095\072\187\077\248\190\247\010\045\203\182\173\174\010\244\201\120\147\038\076\001\006\196\219\103\051\032\082\104\070\023\151\127\241\065\131\226\188\173\091\141\012\168\165\132\151\006\044\119\025\016\037\023\131\161\121\187\007\025\157\164\102\075\021\006\012\232\095\109\016\111\093\134\006\204\120\151\193\056\034\067\003\202\168\239\179\209\096\003\178\001\189\064\062\027\176\204\101\192\064\150\034\178\229\099\255\023\180\252\204\150\109\010\024\208\191\100\069\024\011\133\140\048\250\096\188\103\161\182\194\110\062\176\208\018\087\150\130\090\041\124\175\151\081\189\211\038\228\003\217\038\047\013\168\178\020\182\061\169\113\110\173\081\011\244\047\075\161\065\217\166\176\151\084\159\004\227\095\182\137\222\078\084\166\131\008\108\016\224\095\124\208\192\203\231\218\168\129\118\087\244\214\203\144\200\093\177\098\069\131\193\073\093\047\051\186\177\253\171\151\233\122\039\078\132\113\141\207\251\100\005\006\136\032\110\235\200\006\145\241\057\157\070\004\006\071\248\004\065\029\218\094\023\116\091\024\245\050\091\069\130\106\130\058\070\120\087\082\162\082\146\109\179\116\170\068\248\094\239\076\187\019\033\220\140\081\149\143\237\162\150\032\104\145\203\200\145\035\173\227\162\248\167\023\171\250\187\163\033\197\065\244\141\216\026\155\124\221\186\049\236\197\196\056\003\253\062\126\198\063\002\165\212\108\084\219\199\013\084\211\109\080\075\250\207\216\089\223\203\126\159\020\232\109\117\181\161\007\206\040\138\189\224\165\004\133\235\076\039\218\034\211\055\175\226\068\186\173\027\101\195\149\173\177\237\017\165\094\080\215\074\227\040\183\200\204\042\210\109\160\010\033\012\087\106\028\226\024\187\004\183\150\013\073\028\135\103\203\239\202\008\055\168\205\058\204\089\104\091\146\037\245\178\044\236\205\169\123\072\146\113\122\123\053\025\171\198\033\204\174\251\167\212\089\222\205\062\002\233\038\148\094\108\167\163\072\173\013\013\035\198\066\224\235\198\165\036\140\151\072\036\172\247\141\241\128\121\162\194\146\183\007\040\211\081\226\016\246\208\127\054\006\103\206\068\189\232\083\017\129\168\152\028\037\171\177\045\180\107\230\097\028\180\187\176\206\237\230\239\017\230\212\134\007\087\234\058\057\147\222\104\196\019\099\145\100\117\046\227\162\190\079\117\120\242\152\049\099\156\007\068\074\099\123\076\195\117\122\219\038\153\017\200\149\034\079\136\006\095\023\240\102\211\097\196\186\236\164\136\065\054\133\177\054\028\102\188\034\034\144\062\046\079\033\141\006\101\180\021\230\173\235\180\065\031\015\174\178\021\182\093\143\076\128\241\161\143\020\155\170\026\134\172\214\047\066\115\028\063\215\070\107\213\042\050\028\014\159\180\173\119\048\065\235\027\141\184\215\228\147\068\189\131\142\135\149\024\056\222\094\215\185\125\038\224\198\144\099\132\094\052\226\035\061\184\082\109\132\190\097\241\071\179\225\127\116\177\185\068\031\171\170\174\131\108\017\238\197\182\013\116\016\212\089\014\227\233\100\124\117\222\198\061\023\076\035\098\118\065\204\219\202\078\065\224\059\032\020\200\067\194\013\131\056\232\135\216\168\015\102\026\094\004\252\054\022\224\100\250\219\180\171\034\140\093\176\198\035\144\017\133\062\246\013\236\052\157\235\050\129\248\132\239\195\160\096\130\088\045\011\131\224\090\200\069\154\031\252\013\237\127\056\159\016\006\195\191\011\139\111\065\224\251\184\063\218\152\193\112\155\133\105\060\130\054\162\202\047\098\070\192\045\129\217\101\050\035\114\001\220\007\049\077\100\089\140\115\235\043\243\122\123\229\198\066\111\107\156\196\155\013\215\008\097\012\150\023\149\033\241\187\248\125\220\007\029\062\105\184\106\255\122\092\114\001\205\008\021\067\005\227\068\156\193\003\004\105\112\229\031\155\027\248\029\252\030\025\014\109\031\006\105\074\248\222\073\158\019\232\142\182\004\177\067\196\053\060\076\196\032\208\247\048\097\221\020\224\122\184\046\197\056\034\041\134\225\234\243\094\160\103\003\154\238\039\136\053\034\051\003\097\143\007\140\025\002\070\136\007\143\050\014\102\078\058\082\130\255\143\239\225\251\248\119\248\247\052\211\072\022\128\236\024\122\179\094\167\211\010\067\223\101\011\186\014\087\166\243\140\202\152\072\199\097\102\194\197\145\001\232\131\210\020\088\041\125\240\223\193\239\144\193\192\040\209\017\016\144\034\229\058\038\179\225\154\019\090\136\079\214\198\172\055\117\029\092\045\052\033\073\006\016\033\243\131\092\037\254\031\012\143\239\106\025\064\159\164\054\090\081\193\203\130\092\066\175\014\154\172\011\198\229\058\029\150\076\035\226\171\180\004\040\209\046\154\073\073\156\193\110\144\193\096\048\024\012\006\131\193\096\048\024\012\070\108\240\031\055\242\101\045\242\161\179\244\000\000\000\000\073\069\078\068\174\066\096\130"
+    o.Size=Vector2.new(112,160)
+    o.Position=Vector2.new(round(view.X/2)-56,round(view.Y/2)-80)
+    o.ZIndex=91
+    o.Transparency=1
+    o.Visible=true
+    cfg.intro.start=tick()
+end
+
 local function run()
     local retry,requested,frames=0,false,0
-    local moved=false
     local keyboard=false
     local haveMouse=false
     local still=0
     local cursorX,cursorY=X+round(400*scale),Y+round(35*scale)
+    if visible and district.rows["Startup logo"][3] then
+        local ok=pcall(cfg.startLogo)
+        if not ok then cfg.closeIntro() end
+    end
     render()
     print("[ROPE Menu] Ready | "..hotkeys[1][3].." show/hide | "..hotkeys[3][3].." unload")
     local drag,down=nil,false
-    local lastX,lastY
+    local lastX,lastY,hadFocus
     local function stepFrame()
+        if cfg.intro then
+            local f=cfg.intro
+            local pressedNow=leftPressed()
+            if not visible or tick()-f.start>=1.25 or (pressedNow and not f.held) or iskeypressed(27) then
+                cfg.closeIntro()
+            else
+                f.held=pressedNow
+            end
+        end
         local active=true
         if isrbxactive then active=isrbxactive() end
-        local allow=not waiting and not focus and not district.blockKey
+        if not active and hadFocus then
+            popup,waiting,focus,drag=nil,nil,false,nil
+            cfg.confirmReset=nil
+            dirty=true
+        elseif active and hadFocus==false then
+            for _,key in ipairs(hotkeys) do
+                local k=keyCode(key[3])
+                held[k]=iskeypressed(k)
+            end
+            district.parryDown=iskeypressed(keyCode(district.rows["Parry bind"][3]))
+            down=leftPressed() or (keyboard and iskeypressed(13))
+        end
+        hadFocus=active
+        local allow=active and not waiting and not focus and not district.blockKey
         if allow and pressed(keyCode(hotkeys[3][3])) then return false end
         district:pollParryBind(active and allow and not popup)
         if district.running and not district.running() then return false end
 
+        local wasVisible=visible
         if district.Visible~=visible then
             cfg.confirmReset=nil
             visible=district.Visible dirty=true drag=nil waiting=nil focus=false
         end
-        if allow and pressed(keyCode(hotkeys[1][3])) then
+        local toggleKey=keyCode(hotkeys[1][3])
+        local menuInSearch=focus and active and not waiting and toggleKey>=112 and toggleKey<=135
+        if (allow or menuInSearch) and pressed(toggleKey) then
             cfg.confirmReset=nil
             visible=not visible district.Visible=visible dirty=true drag=nil waiting=nil focus=false
+        end
+        if wasVisible~=visible then
+            popup=nil moving=false cfg.keyError=nil
+            hover=0
         end
         if district.checkFrames and frames%60==0 then
             local ok,reason=pcall(district.checkFrames)
@@ -7358,16 +7795,20 @@ local function run()
             end
         end
         frames=frames+1
-        if waitingForView and frames%15==1 then
+        if not drag and (frames%(waitingForView and 15 or 45)==1 or (visible and not wasVisible)) then
             local ok,size=pcall(viewport)
             if ok and size then
-                view=size
-                waitingForView=false
-                if not moved then
+                if waitingForView or size.X~=view.X or size.Y~=view.Y then
+                    view={X=size.X,Y=size.Y}
+                    scale=min(.80,(view.X-12)/856,(view.Y-12)/644)
+                    badges={}
                     positionWindow()
+                    cursorX,cursorY=X+round(400*scale),Y+round(35*scale)
+                    popup=nil
+                    dirty=true
                 end
-                dirty=true
-            end
+                waitingForView=false
+            else waitingForView=true end
         end
         if not pointer or not identified or frames%90==0 then
             if retry<=0 then
@@ -7381,7 +7822,7 @@ local function run()
             if task.spawn then pcall(function() task.spawn(fetchAvatar) end) end
         end
         local click=false
-        if visible then
+        if visible and active and not cfg.intro then
             if allow and pressed(keyCode(hotkeys[2][3])) then
                 keyboard=not keyboard
                 drag=nil waiting=nil focus=false dirty=true
@@ -7413,23 +7854,27 @@ local function run()
                 click=iskeypressed(13) and not focus and not waiting
             end
         end
-        showCursor(visible and keyboard)
+        showCursor(visible and active and keyboard)
         if not click then
             if moving then moving=false dirty=true end
             drag=nil
         end
-        if visible then
+        if visible and active and not cfg.intro then
             local a,b=(mouse.X-X)/scale,(mouse.Y-Y)/scale
             if pressed(27) then
                 popup=nil waiting=nil focus=false query="" cfg.confirmReset=nil cfg.selected=nil dirty=true
             end
             if active and (waiting or focus) then
-                for k=2,222 do
-                    if k~=27 and pressed(k) then
+                for k=2,254 do
+                    local textKey=k==8 or k==13 or k==32 or (k>=48 and k<=57) or (k>=65 and k<=90)
+                    if k~=27 and (waiting or textKey) and pressed(k) then
                         if waiting then
                             if district.assignKey(waiting,k) then waiting=nil end
                         elseif k==8 then query=string.sub(query,1,-2) cfg.lastQuery=nil
-                        elseif k==13 then focus=false
+                        elseif k==13 then
+                            focus=false
+                            local result=cfg.firstResult
+                            if result and cfg.lastQuery==query and query~="" then cfg.go(result.page,result) end
                         elseif #query<16 and (k==32 or k>=48 and k<=57 or k>=65 and k<=90) then
                             query=query..string.lower(string.char(k))
                         end
@@ -7448,8 +7893,7 @@ local function run()
                 if hit==0 or targets[hit].owner~=cfg.confirmReset then cfg.confirmReset=nil end
                 if hit>0 then drag=targets[hit][5]()
                 elseif popup then popup=nil
-                elseif a>=0 and a<=856 and b>=0 and b<=644 and not lock[3] then
-                    moved=true
+                elseif a>=0 and a<=856 and b>=0 and b<=644 then
                     drag=startDrag(mouse.X,mouse.Y)
                 end
             end
@@ -7457,12 +7901,24 @@ local function run()
             lastX,lastY=mouse.X,mouse.Y
         end
         if waiting and not district.capture then
-            for k=2,222 do held[k]=iskeypressed(k) end
+            for k=2,254 do held[k]=iskeypressed(k) end
         end
         district.capture=waiting
         district:sync()
-        if click then cfg.pending=true end
-        if not click and cfg.pending and writefile then saveConfig() end
+        if cfg.undo and dirty then
+            for r in pairs(cfg.undo.values) do
+                if r[3]~=r.initial then cfg.undo=nil break end
+            end
+        end
+        if click and not down then cfg.pending=true end
+        if not click and writefile then
+            if cfg.retry and tick()>=cfg.nextTry then cfg.pending=true end
+            if cfg.pending and (not cfg.retry or tick()>=cfg.nextTry) then
+                local previous=cfg.retry==true
+                saveConfig()
+                if previous~=(cfg.retry==true) then dirty=true end
+            end
+        end
         down=click
         if dirty and not moving then render() end
         return true
@@ -7487,6 +7943,7 @@ else
     print("[ROPE Menu] Startup: "..tostring(step))
 end
 stopped=true
+cfg.closeIntro()
 district.Alive=false
 if district.shutdown then pcall(district.shutdown,"menu unloaded") end
 if writefile and (cfg.pending or cfg.retry) then cfg.pending=true saveConfig() end
