@@ -1,4 +1,4 @@
--- ROPE / Violence District. Default keys: F1 menu, F2 keyboard cursor, End unload.
+-- ROPE / Violence District. Default keys: F1 menu, End unload.
 -- Gameplay adapted from tester945/KdmFTiAR, MViolenceDistrict.lua
 local function startDistrict(window)
 -- Keep settings in one register in the Matcha VM.
@@ -56,7 +56,7 @@ options.palletPollInterval = .125
 options.loopInterval = 1 / 60
 options.bDebugStats = false
 local vault = {Enabled = false, Distance = 0, Angle = 180, Speed = 0}
-local moonwalk = {Enabled = false, Mode = "Blatant", DefaultKey = 0x05}
+local moonwalk = {Enabled = false, DefaultKey = 0x05}
 options.bGiftESP = true
 options.giftColor = Color3.fromRGB(0, 255, 0)
 
@@ -109,7 +109,7 @@ local Players = game:GetService("Players")
 local attackDefaults = {Height=7}
 local localRadius = 1.5
 local localHalfHeight = 2.5
-local parryTuning = {Prediction=.06, Range=6.9, HumanizeMs=0, PastTime=.3, Revision=0}
+local parryTuning = {Prediction=.06, Range=10, HumanizeMs=0, Lead=.055, RTT=0}
 function parryTuning.Active()
     return options.bAutoParry and not window.Listening
 end
@@ -213,6 +213,7 @@ function guard.Unload(reason, keepMenu)
     end)
     end
     _G.MatchaVDDrawings = nil
+    if guard.ReleaseParry then guard.ReleaseParry() end
     if guard.StopCrouch then pcall(guard.StopCrouch) end
     pcall(keyrelease,0x20)
     if not guard.Paused and _G.MatchaVDBlindRestore then pcall(_G.MatchaVDBlindRestore) end
@@ -263,13 +264,21 @@ local function ResumeJob(job, now)
     if not ok then
         if job.Name=="Auto pallet" and guard.StopPallet then pcall(guard.StopPallet) end
         if job.Name=="Parry" then
+            if guard.ResetParry then guard.ResetParry() end
             if guard.StopCrouch then pcall(guard.StopCrouch) end
             window.ParryStatus="error"
             if options.bAutoCrouch then window.CrouchStatus="Error" end
             if writefile then pcall(writefile,"ROPE-react.txt","Parry error: "..tostring(err)) end
         end
-        print("[MatchaVD] " .. job.Name .. " failed, restarting in 1 s: " .. tostring(err))
-        job.Thread, job.WakeAt = coroutine.create(job.Fn), now + 1
+        local retry=1
+        if job.Name=="Parry" then
+            -- Reacquire invalidated character references promptly after a
+            -- single failure, but back off if the error persists.
+            job.Retry=now-(job.LastFault or -math.huge)>2 and .05 or math.min(1,(job.Retry or .05)*2)
+            job.LastFault,retry=now,job.Retry
+        end
+        print("[MatchaVD] " .. job.Name .. " failed, retry in "..retry.." s: " .. tostring(err))
+        job.Thread, job.WakeAt = coroutine.create(job.Fn), now + retry
     elseif coroutine.status(job.Thread) == "dead" then
         job.Done = true
     end
@@ -289,6 +298,7 @@ task.spawn(function()
             if problem and not guard.Paused then
                 guard.Paused = true
                 guard.SuspendOverlay()
+                if guard.ResetParry then guard.ResetParry() end
                 if guard.StopPallet then pcall(guard.StopPallet) end
                 if guard.StopCrouch then pcall(guard.StopCrouch) end
                 print("[ROPE] Waiting: "..tostring(problem))
@@ -325,6 +335,7 @@ task.spawn(function()
         end
         task.wait((scheduler.FastUntil or 0)>tick() and 1/120 or scheduler.Tick)
     end
+    if guard.ReleaseParry then guard.ReleaseParry() end
 end)
 
 local blockReads = false
@@ -348,7 +359,7 @@ local function BlockU64(block, offset)
     return buffer.readu32(block, offset) + buffer.readu32(block, offset + 4) * 4294967296
 end
 
-local parry = {History = {}, LastParry = 0, NextRefresh = 0, AnimationIds = {}, CrouchAnimations = {
+local parry = {LastParry = -math.huge, NextRefresh = 0, AnimationIds = {}, CrouchAnimations = {
     ["100014992013740"] = {Name = "Abysswalker lunge", Duration = 1.1, Range = 30},
 }, RenderHistory = {}, KillerRenderHistory = {}}
 parry.Ring={Lines={}}
@@ -824,9 +835,76 @@ do
     end
 end
 
+do
+    -- CFrame and the displayed view can refer to adjacent frames. Probe
+    -- the render projection once per frame, never once per object/vertex.
+    local function probe(point)
+        local s,visible=WorldToScreen(point)
+        if not visible or not s then return end
+        return (s.X-frame.HalfWidth)/frame.Focal,(frame.HalfHeight-s.Y)/frame.Focal
+    end
+    local function axis(center,offset,cx,cy,horizontal)
+        local x1,y1=probe(center+offset)
+        local x2,y2=probe(center-offset)
+        if not (x1 and x2) then return end
+        -- Opposite points have depths Z*(1+q) and Z*(1-q).
+        -- Undo the perspective divide to recover the axis scaled by span/Z.
+        local q=if horizontal then (2*cx-x1-x2)/(x1-x2) else (2*cy-y1-y2)/(y1-y2)
+        if not (math.abs(q)<.45) then return end
+        return Vector3.new((x1-x2+q*(x1+x2))*.5,(y1-y2+q*(y1+y2))*.5,q)
+    end
+    function frame.AlignView(p)
+        local r=Vector3.new(frame.RX,frame.RY,frame.RZ)
+        local u=Vector3.new(frame.UX,frame.UY,frame.UZ)
+        local l=Vector3.new(frame.LX,frame.LY,frame.LZ)
+        local f=frame.Focal
+        local span=math.min(12,10*math.min(frame.HalfWidth,frame.HalfHeight)/f)
+        if span<1 then return end
+        local center=p+l*16
+        local check=p+l*8+r*(span*.2)+u*(span*.15)
+        local tx,ty=probe(check)
+        local cx,cy=probe(center)
+        if not (cx and tx) then return end
+        -- Fast path when the two views already coincide.
+        if math.max(math.abs(cx),math.abs(cy),math.abs(tx-span*.025),math.abs(ty-span*.01875))*f<.03 then return end
+        local a=axis(center,r*span,cx,cy,true)
+        local b=axis(center,u*span,cx,cy,false)
+        if not (a and b) then return end
+        local sa,sb=a.Magnitude,b.Magnitude
+        if not (sa>0 and sb>0 and math.abs(sa-sb)*f<.12) then return end
+        a,b=a/sa,b/sb
+        if not (a.X>.90 and b.Y>.90 and math.abs(a:Dot(b))*f<.15) then return end
+        b=(b-a*a:Dot(b)).Unit
+        local c=Vector3.new(a.Y*b.Z-a.Z*b.Y,a.Z*b.X-a.X*b.Z,a.X*b.Y-a.Y*b.X)
+        local right=r*a.X+u*b.X+l*c.X
+        local up=r*a.Y+u*b.Y+l*c.Y
+        local look=r*a.Z+u*b.Z+l*c.Z
+        local origin=center-(right*cx+up*cy+look)*(2*span/(sa+sb))
+        -- Reject mixed frames, quantized results and incompatible lenses.
+        -- The independent off-axis point is at half the calibration depth.
+        local d=check-origin
+        local z=d:Dot(look)
+        if not (z>1 and (origin-p).Magnitude<5
+            and math.abs(d:Dot(right)/z-tx)*f<.15 and math.abs(d:Dot(up)/z-ty)*f<.15) then return end
+        -- A small lens change can resemble forward travel on one plane.
+        -- Verify the opposite side at close range before accepting the fit.
+        local near=p+l*2.5-r*(span*.065)-u*(span*.05)
+        local nx,ny=probe(near)
+        if not nx then return end
+        d=near-origin
+        z=d:Dot(look)
+        if not (z>.2 and math.abs(d:Dot(right)/z-nx)*f<.18
+            and math.abs(d:Dot(up)/z-ny)*f<.18) then return end
+        frame.PX,frame.PY,frame.PZ=origin.X,origin.Y,origin.Z
+        frame.RX,frame.RY,frame.RZ=right.X,right.Y,right.Z
+        frame.UX,frame.UY,frame.UZ=up.X,up.Y,up.Z
+        frame.LX,frame.LY,frame.LZ=look.X,look.Y,look.Z
+    end
+end
+
 local function UpdateCamera(now)
     local camera=workspace.CurrentCamera
-    if not camera then frame.NextLens=0 return end
+    if not camera then return end
     guard.Try("FovChange",guard.ApplyLens,camera,now)
     local cf=camera.CFrame
     if not cf then return end
@@ -851,13 +929,9 @@ local function UpdateCamera(now)
     local direction=x*ux+y*uy+z*uz
     if not (math.abs(direction)>.25 and math.abs(direction)<1.5) then return end
     if direction<0 then x,y,z=-x,-y,-z end
-    local w,h=frame.HalfWidth,frame.HalfHeight
-    local resize=not frame.NextLens or now>=frame.NextLens or frame.ViewMap~=world.MapAddress
-    if resize then
-        local size=camera.ViewportSize
-        if not size then return end
-        w,h=size.X*.5,size.Y*.5
-    end
+    local size=camera.ViewportSize
+    if not size then return end
+    local w,h=size.X*.5,size.Y*.5
     if not (w and h and w>=1 and h>=1 and w<1e5 and h<1e5) then return end
     local focal=frame.Focal
     if frame.Fov~=fov or h~=frame.HalfHeight then focal=h/math.tan(math.rad(fov)*.5) end
@@ -868,7 +942,8 @@ local function UpdateCamera(now)
     frame.RX,frame.RY,frame.RZ=rx,ry,rz
     frame.UX,frame.UY,frame.UZ=x,y,z
     frame.HalfWidth,frame.HalfHeight,frame.Fov,frame.Focal=w,h,fov,focal
-    if resize then frame.NextLens=now+.12 end
+    if world.MapAddress and WorldToScreen then pcall(frame.AlignView,p) end
+    frame.Missed=false
     frame.ViewMap,frame.ViewTime,frame.Ready=world.MapAddress,now,true
 end
 
@@ -887,7 +962,7 @@ local function GrowLines()
     end
 end
 
-local function DrawLine(x1, y1, x2, y2, color, width, opacity, layer)
+local function DrawLine(x1, y1, x2, y2, color, width, opacity, layer, va, vb)
     usedLines += 1
     if usedLines>#lines then
         wantedLines=usedLines+11
@@ -900,12 +975,12 @@ local function DrawLine(x1, y1, x2, y2, color, width, opacity, layer)
     if entry.Layer~=layer then entry.Object.ZIndex=layer entry.Layer=layer end
     if entry.X1 ~= x1 or entry.Y1 ~= y1 then
         entry.X1, entry.Y1 = x1, y1
-        entry.Object.From = Vector2.new(x1, y1)
+        entry.Object.From = va or Vector2.new(x1, y1)
         stats.Writes += 1
     end
     if entry.X2 ~= x2 or entry.Y2 ~= y2 then
         entry.X2, entry.Y2 = x2, y2
-        entry.Object.To = Vector2.new(x2, y2)
+        entry.Object.To = vb or Vector2.new(x2, y2)
         stats.Writes += 1
     end
     if entry.Color ~= color then
@@ -973,7 +1048,7 @@ local function GrowTriangles()
     end
 end
 
-local function DrawTriangle(x1, y1, x2, y2, x3, y3, color, opacity)
+local function DrawTriangle(x1, y1, x2, y2, x3, y3, color, opacity, va, vb, vc)
     usedTriangles += 1
     if usedTriangles>#triangles then
         wantedTriangles=usedTriangles+5
@@ -984,15 +1059,15 @@ local function DrawTriangle(x1, y1, x2, y2, x3, y3, color, opacity)
     if entry.Alpha~=alpha then entry.Object.Transparency=alpha entry.Alpha=alpha end
     if entry.X1 ~= x1 or entry.Y1 ~= y1 then
         entry.X1, entry.Y1 = x1, y1
-        entry.Object.PointA = Vector2.new(x1, y1)
+        entry.Object.PointA = va or Vector2.new(x1, y1)
     end
     if entry.X2 ~= x2 or entry.Y2 ~= y2 then
         entry.X2, entry.Y2 = x2, y2
-        entry.Object.PointB = Vector2.new(x2, y2)
+        entry.Object.PointB = vb or Vector2.new(x2, y2)
     end
     if entry.X3 ~= x3 or entry.Y3 ~= y3 then
         entry.X3, entry.Y3 = x3, y3
-        entry.Object.PointC = Vector2.new(x3, y3)
+        entry.Object.PointC = vc or Vector2.new(x3, y3)
     end
     if entry.Color ~= color then
         entry.Color = color
@@ -1172,25 +1247,7 @@ local function Highlight(pose, color, anyDistance, kind, capture, alert)
         end
     end
     if points < 3 then return end
-    -- Hold the complete hull for subpixel noise only. Never chase the
-    -- camera with interpolation or pin individual vertices independently.
-    if not capture and not behind and (kind or pose.StaticGen) then
-        local last=pose.ScreenHull
-        local steady=last~=nil
-        if steady then
-            for i=1,8 do
-                if math.abs(screenX[i]-last[i])>.18 or math.abs(screenY[i]-last[i+8])>.18 then
-                    steady=false break
-                end
-            end
-        end
-        if steady then
-            for i=1,8 do screenX[i],screenY[i]=last[i],last[i+8] end
-        else
-            if not last then last=table.create(16) pose.ScreenHull=last end
-            for i=1,8 do last[i],last[i+8]=screenX[i],screenY[i] end
-        end
-    end
+    -- Keep the current fractional positions, even on very slow pans.
     local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
     for i = 1, points do
         local sx, sy = screenX[i], screenY[i]
@@ -1211,19 +1268,10 @@ local function Highlight(pose, color, anyDistance, kind, capture, alert)
         end
     end
     if raised then
-        -- Preserve the six-pixel gap at every scale.
+        -- Keep one anchor when the top edge crosses the viewport.
         local s=options.ESP.BadgeScale(ox,oy,oz)
-        local gap,room=6+11*s,6+22*s
         local x=(math.max(0,minX)+math.min(halfWidth*2,maxX))*.5
-        if minY>=room then
-            options.ESP.Mark(kind,x,minY-gap,nil,s)
-        elseif maxY+room<=halfHeight*2 then
-            options.ESP.Mark(kind,x,maxY+gap,nil,s)
-        else
-            local y=(math.max(0,minY)+math.min(halfHeight*2,maxY))*.5
-            if minX>=room then options.ESP.Mark(kind,minX-gap,y,nil,s)
-            elseif maxX+room<=halfWidth*2 then options.ESP.Mark(kind,maxX+gap,y,nil,s) end
-        end
+        options.ESP.Mark(kind,x,math.max(11*s,minY-6-11*s),nil,s)
     end
     if iconsOnly then return end
 
@@ -1254,6 +1302,18 @@ local function Highlight(pose, color, anyDistance, kind, capture, alert)
     if count < 3 then return end
     if capture then capture(count,minX,minY,maxX,maxY) return end
     local esp=options.ESP
+    -- Reuse one Vector2 per hull vertex for all passes of this object.
+    -- Exact matches save allocations at rest without snapping moving points.
+    local vectors=pose.DrawVertices
+    if not vectors then vectors=table.create(36) pose.DrawVertices=vectors end
+    for i=1,count do
+        local k=hull[i]
+        local x,y=screenX[k],screenY[k]
+        if vectors[k+12]~=x or vectors[k+24]~=y then
+            vectors[k]=Vector2.new(x,y)
+            vectors[k+12],vectors[k+24]=x,y
+        end
+    end
     -- Anchor each wave to the map so camera movement cannot restart it.
     local phase,opacity
     if options.Modern then
@@ -1270,7 +1330,7 @@ local function Highlight(pose, color, anyDistance, kind, capture, alert)
         local first = hull[1]
         for i = 2, count - 1 do
             local b, c = hull[i], hull[i + 1]
-            DrawTriangle(screenX[first], screenY[first], screenX[b], screenY[b], screenX[c], screenY[c], color,opacity)
+            DrawTriangle(screenX[first], screenY[first], screenX[b], screenY[b], screenX[c], screenY[c], color,opacity,vectors[first],vectors[b],vectors[c])
         end
     end
     if options.bHighlightOutline then
@@ -1278,10 +1338,10 @@ local function Highlight(pose, color, anyDistance, kind, capture, alert)
             local a, b = hull[i], hull[i % count + 1]
             if options.Modern then
                 local x,y,u,v=screenX[a],screenY[a],screenX[b],screenY[b]
-                DrawLine(x,y,u,v,esp.Ink,3,.78,1)
-                DrawLine(x,y,u,v,esp.White,1.35,.9,2)
+                DrawLine(x,y,u,v,esp.Ink,3,.78,1,vectors[a],vectors[b])
+                DrawLine(x,y,u,v,esp.White,1.35,.9,2,vectors[a],vectors[b])
             else
-                DrawLine(screenX[a], screenY[a], screenX[b], screenY[b], color)
+                DrawLine(screenX[a], screenY[a], screenX[b], screenY[b], color,nil,nil,nil,vectors[a],vectors[b])
             end
         end
     end
@@ -1292,8 +1352,6 @@ local function Project(wx, wy, wz, minDepth)
     local x, y, z = wx - frame.PX, wy - frame.PY, wz - frame.PZ
     local depth = x * frame.LX + y * frame.LY + z * frame.LZ
     if depth < (minDepth or .1) then return nil end
-    local screen, visible = WorldToScreen(Vector3.new(wx, wy, wz))
-    if visible then return screen.X, screen.Y end
     local scale = frame.Focal / depth
     return frame.HalfWidth + (x * frame.RX + y * frame.RY + z * frame.RZ) * scale, frame.HalfHeight - (x * frame.UX + y * frame.UY + z * frame.UZ) * scale
 end
@@ -1313,6 +1371,8 @@ function parry.Report(now)
     local k=parry.Killer
     local line=string.format("%s | arm=%s | dist=%.1f | facing=%.2f | samples=%d | lift=%.2f forward=%.2f side=%.2f turn=%.2f | detected=%d sent=%d | last=%s | press=%s",
         state,k and k.PartName or "-",d.Distance or -1,d.Facing or 0,d.Samples,d.Lift or 0,d.Forward or 0,d.Side or 0,d.Turn or 0,d.Detected,d.Sent,d.Last or "-",d.Press or "-")
+    line ..= string.format(" | rtt=%.0fms lead=%.0fms expired=%d failed=%d",
+        parryTuning.RTT*1000,parryTuning.Lead*1000,d.Expired or 0,d.Failed or 0)
     if line~=d.Events[#d.Events] then
         if #d.Events>=16 then table.remove(d.Events,1) end
         table.insert(d.Events,line)
@@ -1320,15 +1380,27 @@ function parry.Report(now)
     end
     d.Samples,d.Lift,d.Forward,d.Side,d.Turn=0,0,0,0,0
 end
+-- A missing frame may invalidate the attack, never a completed input.
+function parry.ClearMotion()
+    parry.Attack=nil
+    if parry.Killer then parry.Killer.Samples,parry.Killer.Path=nil,nil end
+end
+
 local function RefreshParry()
     local player = Players.LocalPlayer
     if not player then
-        parry.Killer,parry.Team,parry.HasDagger=nil,nil,false
+        parry.ClearMotion()
+        parry.Killer,parry.Team,parry.HasDagger,parry.LocalRoot=nil,nil,false,nil
         return
     end
     parry.Team = TeamName(player)
     local character = player.Character
     parry.LocalRoot = character and character:FindFirstChild("HumanoidRootPart")
+    local owner=parry.LocalRoot and (parry.LocalRoot.Address or parry.LocalRoot)
+    if owner and owner~=parry.Owner then
+        parry.ClearMotion()
+        parry.Owner,parry.LastParry=owner,-math.huge
+    end
     parry.HasDagger=false
     if parry.LocalRoot and parry.Team=="Survivors" then
         local ok,entry=pcall(parry.ReadItem,player)
@@ -1355,17 +1427,18 @@ local function RefreshParry()
         end
     end
     local old = parry.Killer
-    if killer and old and killer.ID==old.ID and killer.Animator == old.Animator then
-        killer.Tracks = old.Tracks
+    if killer and old and killer.ID==old.ID then
+        if killer.Animator==old.Animator then killer.Tracks=old.Tracks end
         killer.Path=old.Path
         if killer.Hand and old.Hand and (killer.Hand.Address or killer.Hand)==(old.Hand.Address or old.Hand) then
             killer.Samples=old.Samples
+        else
+            parry.Attack=nil
         end
     else
-        parry.Crouch,parry.DuckSample,parry.DashSample,parry.LastDuckTrack=nil,nil,nil,nil
-        parry.Attack,parry.KillerVelocity,parry.LastKillerPosition=nil,nil,nil
+        parry.Crouch,parry.DashSample,parry.LastDuckTrack=nil,nil,nil
+        parry.Attack=nil
         table.clear(parry.AnimationIds)
-        table.clear(parry.History)
     end
     parry.Killer = killer
 end
@@ -1381,8 +1454,31 @@ end
 function parry.Ping()
     if not GetPingValue then return 0 end
     local ok,value=pcall(GetPingValue)
-    return math.clamp((ok and tonumber(value) or 0)/1000,0,.5)
+    local ms=ok and tonumber(value)
+    if not ms or not (ms>0 and ms<math.huge) then return 0 end
+    return math.min(ms/1000,.5)
 end
+
+-- GetPingValue supplies round-trip milliseconds. Keep the last valid
+-- estimate across brief gaps and bound the influence of a single spike.
+function parry.SamplePing(now)
+    if now<(parry.NextPing or 0) then return end
+    parry.NextPing=now+.25
+    local sample=parry.Ping()
+    local t=parryTuning
+    if sample>0 then
+        if not parry.PingAt or now-parry.PingAt>1.5 then
+            t.RTT=sample
+        else
+            t.RTT+=math.clamp(sample-t.RTT,-.10,.10)*.30
+        end
+        parry.PingAt=now
+    elseif not parry.PingAt or now-parry.PingAt>1.5 then
+        t.RTT=0
+    end
+    t.Lead=t.RTT>0 and math.clamp(t.RTT*.5,.015,.145) or .055
+end
+
 local function ScanCrouchTracks(now)
     local killer = parry.Killer
     local head = memory_read("uintptr_t", killer.Animator + activeAnimationsOffset)
@@ -1401,7 +1497,7 @@ local function ScanCrouchTracks(now)
                 if not id or id=="" then current[track]=nil end
                 if id and id~="" then parry.LastDuckTrack=id end
                 local crouch = id and parry.CrouchAnimations[id]
-                if crouch then parry.Crouch = {Config = crouch, Ends = now + crouch.Duration} end
+                if crouch then parry.Crouch = {Config = crouch, Ends = now + crouch.Duration, Track=track} end
             end
         end
         node = memory_read("uintptr_t", node)
@@ -1410,65 +1506,85 @@ local function ScanCrouchTracks(now)
     return next(current)~=nil
 end
 
-local function PastLocalPosition(now)
-    local history = parry.History
-    local chosen = history[1]
-    for i = #history, 1, -1 do
-        if now - history[i].Time >= parryTuning.PastTime then
-            chosen = history[i]
-            break
-        end
-    end
-    return chosen and chosen.Position
-end
-
-local function PredictedKiller(position)
-    local velocity = parry.KillerVelocity
-    if not position or not velocity or parryTuning.Prediction <= 0 then return position end
-    return position + velocity * parryTuning.Prediction
-end
-
 local function AttackRadius(config)
     if config and config.Length then return config.Length + localRadius end
     return parryTuning.Range
 end
 
-local function PressParry(revision,round)
-    local delay = math.random(0, math.max(0, math.floor(parryTuning.HumanizeMs))) / 1000
-    if delay > 0 then task.wait(delay) end
-    if revision~=parryTuning.Revision or round~=world.Round or not Running() or not options.bAutoParry or not parry.HasDagger or not isrbxactive() or not parryTuning.Active() then return end
-    mouse2press()
+-- Only release a press owned by this instance. The scheduler checks both
+-- edges, including after a delay, on focus loss and at shutdown.
+function guard.ReleaseParry()
+    if not parry.ReleaseAt then return end
+    local ok,result=pcall(mouse2release)
+    if not ok or result==false then
+        parry.ReleaseFailures=(parry.ReleaseFailures or 0)+1
+        if parry.ReleaseFailures<3 then return end
+        parry.Trace.Failed=(parry.Trace.Failed or 0)+1
+        window.ParryStatus="release error"
+    end
+    parry.ReleaseAt,parry.ReleaseFailures=nil,nil
+    window.ParryMouseUntil=tick()+.045
+end
+
+local function PressParry(now)
+    if parry.ReleaseAt or parry.CrouchBusy() or not Running() or guard.Paused or not isrbxactive()
+        or not parryTuning.Active() or not parry.HasDagger or parry.Round~=world.Round then return end
+    if not mouse2release then return end
+    local ok,result=pcall(mouse2press)
+    if not ok or result==false then
+        parry.Trace.Failed=(parry.Trace.Failed or 0)+1
+        window.ParryStatus="input error"
+        return
+    end
+    parry.LastParry=now
+    parry.ReleaseAt=now+.07
+    window.ParryMouseUntil=now+.25
+    parry.Attack=nil
+    parry.Killer.Samples=nil
     parry.Trace.Sent+=1
-    parry.Trace.Press=string.format("%s %.1f studs %dms",parry.Trace.Last or "-",parry.Trace.Distance or -1,math.floor(parryTuning.PastTime*1000+.5))
-    parry.FlashUntil=tick()+.19
-    task.spawn(function()
-        task.wait(.07)
-        mouse2release()
-    end)
-    if parry.ArmResult then guard.Try("ArmResult",parry.ArmResult,tick(),true) end
+    parry.Trace.Press=string.format("%s %.1f studs %dms",parry.Trace.Last or "-",parry.Trace.Distance or -1,math.floor(parryTuning.RTT*1000+.5))
+    parry.FlashUntil=now+.19
+    window.ParryStatus="pressed"
+    if parry.ArmResult then guard.Try("ArmResult",parry.ArmResult,now,true) end
+    return true
 end
 
 local function CheckAttack(now)
-    local attack = parry.Attack
-    if not attack or now < attack.Starts or now - parry.LastParry < parryCooldown then return end
-    local killerPosition = PredictedKiller(parry.KillerPosition)
-    local localPosition = PastLocalPosition(now) or parry.LocalPosition
-    if not killerPosition or not localPosition then return end
-    local offset = localPosition - killerPosition
-    local config = attack.Config
-    local radius = AttackRadius(config)
-    local height = config.Height or attackDefaults.Height
-    local path=parry.Killer and parry.Killer.Path
-    local intercept=path and path.Time==now and (path.Intercept or (attack.Windup and path.WindupRange))
-    if not intercept and (math.abs(offset.Y)>height/2+localHalfHeight or offset.X*offset.X+offset.Z*offset.Z > radius*radius) then
-        if not parry.LocalPosition or not parry.KillerPosition then return end
-        local current=parry.LocalPosition-parry.KillerPosition
-        if math.abs(current.Y)>height/2+localHalfHeight or current.X*current.X+current.Z*current.Z>radius*radius then return end
+    local attack=parry.Attack
+    if not attack or now<attack.Starts or now>attack.Ends then return end
+    -- A queued press must still have a valid, facing attacker.
+    if now>attack.Started and not parry.Killer.Samples then
+        parry.Attack=nil
+        return
     end
-    parry.Attack, parry.LastParry = nil, now
-    local revision,round=parryTuning.Revision,world.Round
-    if parryTuning.HumanizeMs<=0 then PressParry(revision,round)
-    else task.spawn(function() PressParry(revision,round) end) end
+    local current=parry.LocalPosition-parry.KillerPosition
+    local radius=AttackRadius(attack.Config)
+    local height=(attack.Config.Height or attackDefaults.Height)*.5+localHalfHeight
+    local path=parry.Killer.Path
+    local intercept=path and path.Time==now and (path.Intercept or (attack.Windup and path.WindupRange))
+    if not intercept and (math.abs(current.Y)>height or current.X^2+current.Z^2>radius^2) then
+        window.ParryStatus="range"
+        return
+    end
+    -- One deadline per swing. Do not spend a cooldown on a cancelled delay.
+    local ready=parry.LastParry+parryCooldown
+    if not attack.SendAt then
+        local spare=math.max(0,attack.Ends-now-parryTuning.Lead-.025)
+        local ms=math.floor(math.min(parryTuning.HumanizeMs,spare*1000))
+        attack.SendAt=math.max(ready,now+(ms>0 and math.random(0,ms)/1000 or 0))
+    end
+    if now<attack.SendAt then
+        window.ParryStatus=now<ready and "cooldown" or "delay"
+        return
+    end
+    local at=tick()
+    if at>attack.Ends then return end
+    local sent=PressParry(at)
+    if not sent then
+        -- An unavailable input API must not generate a stream of clicks.
+        if attack.Retried then parry.Attack=nil
+        else attack.Retried,attack.SendAt=true,now+.035 end
+    end
 end
 
 function parry.HasTracks()
@@ -1499,9 +1615,7 @@ function parry.EarlyLift(samples,now,dist,facing,dy)
     local lift=current.h-base.h
     local across=math.abs(current.s-base.s)
     if forward<.11 or turn<.11 or turn>1.3 or lift<-.06 then return false end
-    -- Estimate half the measured round-trip latency, with a bounded fallback.
-    local ping=parryTuning.PastTime
-    local lead=math.clamp((ping>0 and ping or .145)*.5,.025,.09)
+    local lead=parryTuning.Lead
     local supported=lift>.105 and (current.f-base.f>.09 or across>.07)
     local ceiling=supported and .78 or .63
     local rate=math.min(10,turn/dt)
@@ -1513,7 +1627,7 @@ function parry.Motion(now)
     local k=parry.Killer
     local pos=parry.LocalPosition
     if not k.Hand or not pos or not parry.HasDagger or not options.bAutoParry
-        or not parryTuning.Active() or now-parry.LastParry<parryCooldown then
+        or not parryTuning.Active() then
         k.Samples=nil
         return
     end
@@ -1545,20 +1659,48 @@ function parry.Motion(now)
     local f=x*front.X+y*front.Y+z*front.Z
     local h=x*up.X+y*up.Y+z*up.Z
     local s=x*right.X+y*right.Y+z*right.Z
+    local recovery=parry.DuckRecovery
+    if recovery then
+        -- Only re-arm on a settled, lowered arm. Never compare the first
+        -- fresh swing against a raised pose from the previous ability.
+        local low=h<.38 and f<.65 and (not tilt or tilt>.55)
+        local stable=low and recovery.F and now-recovery.Time<.09
+            and (f-recovery.F)^2+(h-recovery.H)^2+(s-recovery.S)^2<.12^2
+        if not stable then recovery.Since=now end
+        recovery.F,recovery.H,recovery.S,recovery.Time=f,h,s,now
+        k.Samples=nil
+        if not stable or now-recovery.Since<.075 then
+            window.ParryStatus="crouch recovery"
+            return
+        end
+        parry.DuckRecovery=nil
+    end
     local samples=k.Samples or {}
     k.Samples=samples
     while #samples>0 and now-samples[1].t>.115 do table.remove(samples,1) end
     local old=samples[1]
     samples[#samples+1]={t=now,f=f,h=h,s=s,tilt=tilt,reach=reach}
     if not old then return end
+    -- Keep sampling through recovery. Only the last 120 ms can queue a
+    -- fresh swing, and it must still be live when the button is available.
+    if now<parry.LastParry+parryCooldown-.12 then return end
+    if parry.Attack then return end
     trace.Samples+=1
     trace.Lift=math.max(trace.Lift or 0,h-old.h)
     trace.Forward=math.max(trace.Forward or 0,f-old.f)
     trace.Side=math.max(trace.Side or 0,math.abs(s-old.s))
     -- A low wrist can stay below the torso throughout a forward swing.
     if k.PartName=="RightHand" or k.PartName=="RightLowerArm" then
-        local dt=now-old.t
-        local lift,reach,cross=h-old.h,f-old.f,old.s-s
+        -- Repeated identical network poses must not stretch a short swing
+        -- across the entire sample buffer. Keep the last resting sample.
+        local base=old
+        for i=2,#samples-1 do
+            local p=samples[i]
+            if now-p.t<.016 or (p.f-old.f)^2+(p.h-old.h)^2+(p.s-old.s)^2>.0025 then break end
+            base=p
+        end
+        local dt=now-base.t
+        local lift,reach,cross=h-base.h,f-base.f,base.s-s
         local raising=lift>.42 and reach>.35 and f>.35 and (cross>.14 or lift>.66)
         local crossing=cross>.62 and f>.42 and reach>-.12 and lift>-.55
         local span=lift*lift+reach*reach+cross*cross
@@ -1609,7 +1751,7 @@ function parry.Motion(now)
             local rising=lift>=math.max(.32,dt*4.6) and lift<2.6
             local directed=(f>.32 and reach>.19) or (h>.67 and f>-.18 and math.abs(s-base.s)>.12)
             local sustained=mid.h>base.h+.07 and h>=mid.h-.07
-            local raised=h>.83 and mid.h>.75 and f>-.28 and mid.f>-.35
+            local raised=h>.83 and mid.h>.75 and f>-.28 and mid.f>-.35 and (lift>.16 or reach>.20)
             local approaching=path and path.WindupRange and path.Advancing
             if ((distance<=parryTuning.Range or approaching) and rising and directed and sustained)
                 or (raised and approaching) then
@@ -1671,9 +1813,9 @@ function parry.Approach(now)
     while #path>0 and now-path[1].t>.115 do table.remove(path,1) end
     local old=path[1]
     local last=path[#path]
-    if last and ((b.X-last.bx)^2+(b.Z-last.bz)^2>64 or now<=last.t) then
-        k.Path=nil
-        parry.KillerVelocity=nil
+    if last and ((b.X-last.bx)^2+(b.Z-last.bz)^2>64
+        or (a.X-last.bx-last.x)^2+(a.Z-last.bz-last.z)^2>64 or now<=last.t) then
+        parry.ClearMotion()
         return
     end
     path[#path+1]={t=now,x=x,z=z,y=y,bx=b.X,bz=b.Z}
@@ -1683,10 +1825,12 @@ function parry.Approach(now)
     local speed2=vx*vx+vz*vz
     local toward=x*vx+z*vz
     if speed2<1 or speed2>150*150 or toward<=0 then return end
-    local horizon=math.min(.18,parryTuning.Prediction+math.min(.055,parryTuning.PastTime*.35))
+    -- Project the relative path at one time. Combining a full RTT-old
+    -- local position with a future target position exaggerated separation.
+    local horizon=math.min(.18,parryTuning.Prediction+math.min(.085,parryTuning.Lead*.65))
     local t=math.min(horizon,toward/speed2)
     local vertical=y+(y-old.y)*t/dt
-    path.Intercept=(x-vx*t)^2+(z-vz*t)^2<=radius*radius and math.abs(vertical)<=6
+    path.Intercept=d2<=(radius+3)^2 and (x-vx*t)^2+(z-vz*t)^2<=radius*radius and math.abs(vertical)<=6
     -- Extra lead is reserved for a raised weapon on a converging path.
     if #path<3 or dt<.032 or toward*toward<.64*d2*speed2 then return end
     local d=math.sqrt(d2)
@@ -1695,19 +1839,21 @@ function parry.Approach(now)
     local second=(b.X-middle.bx)*x+(b.Z-middle.bz)*z
     if first<d*.04 or second<d*.04 or (first+second)<d*dt*6 then return end
     path.Advancing=true
-    local lead=math.min(.15,parryTuning.Prediction+math.min(.09,parryTuning.PastTime*.5),toward/speed2)
+    local lead=math.min(.21,parryTuning.Prediction+parryTuning.Lead,toward/speed2)
     path.WindupRange=d<=radius+4 and (x-vx*lead)^2+(z-vz*lead)^2<=radius*radius
         and math.abs(y+(y-old.y)*lead/dt)<4.5
 end
 
 function parry.ResetState()
-    parryTuning.Revision+=1
-    parry.Attack,parry.NextRefresh=nil,0
-    if parry.Killer then parry.Killer.Samples,parry.Killer.Path=nil,nil end
+    guard.ReleaseParry()
+    parry.ClearMotion()
+    parry.NextRefresh=0
     parry.FlashUntil=nil
     parry.Ring.Time=nil
     window.ParryStatus=options.bAutoParry and "waiting" or "off"
 end
+
+guard.ResetParry=parry.ResetState
 
 function parry.Detect(now)
     local k=parry.Killer
@@ -1721,34 +1867,74 @@ function parry.Detect(now)
         parry.DuckTracks=false
     end
     if options.bAutoCrouch and parry.CheckDuck then guard.Try("Abyss motion",parry.CheckDuck,now) end
+    local recovery=parry.DuckRecovery
+    if recovery and (recovery.ID~=k.ID or recovery.Round~=world.Round or not options.bAutoCrouch) then
+        parry.DuckRecovery=nil
+        recovery=nil
+    end
+    if parry.CrouchBusy() then
+        if recovery then recovery.At=now end
+        -- Discard the pending swing and all pre-crouch samples. Release only
+        -- our own RMB before Auto Crouch can press Ctrl in this same tick.
+        parry.ClearMotion()
+        guard.ReleaseParry()
+        window.ParryStatus=options.bAutoParry and "crouching" or "off"
+        return
+    end
     if not parryTuning.Active() or not parry.HasDagger then
         k.Samples,k.Path,parry.Attack=nil,nil,nil
         window.ParryStatus=not options.bAutoParry and "off" or (window.Listening and "paused" or (parry.HasDagger and "waiting" or "dagger"))
         return
     end
+    if recovery then
+        -- Ctrl may be released before the lunge animation blends out. Keep
+        -- the tail out of both motion buffers, even if a track vanishes early.
+        local playing=recovery.Track and k.Tracks and k.Tracks[recovery.Track]
+        if playing and now-recovery.At<1.5 then recovery.LastSeen=now end
+        local age=now-(recovery.LastSeen or recovery.At)
+        if age<.35+parryTuning.Lead then
+            parry.ClearMotion()
+            window.ParryStatus="crouch recovery"
+            return
+        end
+        if age>=1.1 then parry.DuckRecovery=nil end
+    end
     parry.Approach(now)
     -- Closing speed only helps predict range after a strike has been detected.
-    window.ParryStatus=k.Hand and "ready" or "missing"
-    if not parry.Attack then
-        parry.Motion(now)
-        if parry.Attack then
-            parry.Trace.Detected+=1
-            parry.Trace.Last=parry.Attack.Kind or (parry.Attack.Windup and "lift" or "slash")
-        end
-    else k.Samples=nil end
+    window.ParryStatus=not k.Hand and "missing" or (now<parry.LastParry+parryCooldown and "cooldown" or "ready")
+    local previous=parry.Attack
+    if previous and not previous.SendAt and now-previous.Started>.12 then
+        -- A distant swing must not obscure a new one at close range.
+        parry.Attack=nil
+    end
+    parry.Motion(now)
+    if not parry.Attack then parry.Attack=previous end
+    if parry.Attack and parry.Attack~=previous then
+        parry.Trace.Detected+=1
+        parry.Trace.Last=parry.Attack.Kind or (parry.Attack.Windup and "lift" or "slash")
+    end
 end
 
 local function UpdateParry(now)
-    if parry.Round~=world.Round then guard.StopCrouch() parry.ResetState() end
-    if now >= parry.NextRefresh or parry.Round~=world.Round then
-        parry.Round=world.Round
-        parry.NextRefresh = NextSlot(now, .12)
+    if parry.Round~=world.Round then
+        guard.StopCrouch()
+        parry.ResetState()
+        parry.Round,parry.Owner,parry.LastParry=world.Round,nil,-math.huge
+    end
+    if options.bAutoParry then parry.SamplePing(now) end
+    if now>=parry.NextRefresh then
+        local hadDagger=parry.HasDagger
+        local hadHand=parry.Killer and parry.Killer.Hand
         RefreshParry()
-        parryTuning.PastTime = parry.Ping()
+        local lost=(hadDagger and not parry.HasDagger)
+            or (hadHand and not (parry.Killer and parry.Killer.Hand))
+        local close=parry.Killer and parry.Killer.Path
+        parry.NextRefresh=now+(lost and .045 or (options.bAutoParry and (close and .14 or .25) or .5))
     end
     if not parry.Killer or not parry.LocalRoot or parry.Team ~= "Survivors" then
         window.ParryStatus=options.bAutoParry and "waiting" or "off"
-        parry.Attack, parry.Crouch, parry.KillerPosition = nil, nil, nil
+        parry.ClearMotion()
+        parry.Crouch, parry.KillerPosition = nil, nil
         return false
     end
     parry.KillerPosition = parry.Killer.Root.Position
@@ -1756,31 +1942,21 @@ local function UpdateParry(now)
         parry.Killer, parry.Attack, parry.Crouch, parry.NextRefresh = nil, nil, nil, 0
         return false
     end
-    local elapsed = now - (parry.LastKillerTime or 0)
-    if parry.LastKillerPosition and elapsed > 0 and elapsed < .5 then
-        local delta = (parry.KillerPosition - parry.LastKillerPosition) / elapsed
-        local flat = Vector3.new(delta.X, 0, delta.Z)
-        parry.KillerVelocity = if parry.KillerVelocity then parry.KillerVelocity*.7+flat*.3 else flat
-    else
-        parry.KillerVelocity = nil
+    parry.LocalPosition=parry.LocalRoot.Position
+    if not parry.LocalPosition then
+        parry.ClearMotion()
+        parry.NextRefresh=0
+        return false
     end
-    parry.LastKillerPosition, parry.LastKillerTime = parry.KillerPosition, now
-    parry.LocalPosition = parry.LocalRoot and parry.LocalRoot.Position
-    local history = parry.History
-    if parry.LocalPosition then
-        local last = history[#history]
-        if last and now - last.Time > .5 then table.clear(history) end
-        history[#history + 1] = {Time = now, Position = parry.LocalPosition}
-        while #history > 2 and now - history[2].Time >= parryTuning.PastTime do
-            table.remove(history, 1)
-        end
+    if parry.Attack and now>parry.Attack.Ends then
+        parry.Trace.Expired=(parry.Trace.Expired or 0)+1
+        parry.Attack=nil
     end
-    if parry.Attack and now > parry.Attack.Ends then parry.Attack = nil end
     parry.Detect(now)
     if parry.Crouch and now > parry.Crouch.Ends then parry.Crouch = nil end
     if options.bAutoParry and parry.HasDagger and parryTuning.Active() then
         local path=parry.Killer.Path
-        if path then scheduler.FastUntil=now+.08 end
+        if path then scheduler.FastUntil=math.max(scheduler.FastUntil or 0,now+.08) end
         CheckAttack(now)
     end
     return true
@@ -2887,6 +3063,11 @@ local UpdateAutoCrouch, ReleaseCrouch
 do
     local held,manual
     local input={preferred=0x11}
+    -- Detection precedes Ctrl dispatch. Cover the decision frame, alternate
+    -- key retry and the final held frame, without blocking manual crouches.
+    function parry.CrouchBusy()
+        return options.bAutoCrouch and (parry.Crouch~=nil or held~=nil or input.retry~=nil)
+    end
     local function attribute(obj,name)
         if not obj then return nil end
         local ok,value=pcall(ReadAttribute,obj,name)
@@ -2905,13 +3086,12 @@ do
     local function ctrlDown()
         return iskeypressed(0x11) or iskeypressed(0xA2)
     end
-    local config={Range=12,Duration=.74}
     local rush={Range=30,Duration=1.16}
     local log={events={},next=0,speed=0,refresh=0}
     local function status(now,label,event)
         window.CrouchStatus=label
         if not writefile or (not event and now<log.next) then return end
-        if not event and log.label==label and (now<log.refresh or (label~="Ready" and label~="Motion only" and label~="Dash only")) then return end
+        if not event and log.label==label and (now<log.refresh or (label~="Ready" and label~="Dash only")) then return end
         local text=string.format("%.2f | %s | killer=%s | dist=%.1f | approach=%.1f | tracks=%s | id=%s | arm=%s | %s",
             now,label,tostring(world.KillerType),log.distance or -1,log.speed,
             tostring(parry.DuckTracks==true),tostring(parry.LastDuckTrack or "-"),
@@ -2926,122 +3106,55 @@ do
         local name=tostring(world.KillerType or ""):lower():gsub("[^a-z]","")
         return name:find("abysswalker",1,true)~=nil
     end
-    -- The lunge can start outside arm range, or with the arm hidden.
-    -- Measure the attacker's own horizontal travel, not the survivor's motion.
-    local function dash(now,k,me,root)
-        local old=parry.DashSample
-        local x,z=me.X-root.X,me.Z-root.Z
-        local d=math.sqrt(x*x+z*z)
-        local close=d<=13
-        if close then
-            parry.DuckFastUntil=now+.10
-            scheduler.FastUntil=math.max(scheduler.FastUntil or 0,parry.DuckFastUntil)
-        end
-        local same=old and old.id==k.ID
-        if same and now-old.t<(close and .006 or .026) then return end
-        if same and root.X==old.x and root.Z==old.z then
-            -- Do not average the first burst of speed over a stationary pause.
-            -- Leave some room for replicated positions that arrive in batches.
-            if close and now-old.t>=.045 then
-                old.idle=now
-                old.fast=false
-                log.speed=0
-            elseif not close and now-old.t>=.095 then
-                old.t=now
-                old.fast=false
-                log.speed=0
-            end
-            return
-        end
-        local dt=same and now-old.t or 0
-        if close and same and old.idle and now-old.idle<.05 then dt=math.max(.016,now-old.idle) end
-        if close and same and dt<.017 then
-            local moved=(root.X-old.x)^2+(root.Z-old.z)^2
-            if moved<.38^2 then return end
-        end
-        local sample={id=k.ID,t=now,x=root.X,z=root.Z}
-        parry.DashSample=sample
-        if dt<=0 or dt>.22 then return end
-        if close then dt=math.max(.012,dt) end
-        local vx,vz=(root.X-old.x)/dt,(root.Z-old.z)/dt
-        local speed=math.sqrt(vx*vx+vz*vz)
-        -- Measure the actual loss of distance against the SAME survivor
-        -- position at both ends. A turn at a wall can change facing instantly.
-        local before=math.sqrt((me.X-old.x)^2+(me.Z-old.z)^2)
-        local closing=(before-d)/dt
-        local alignment=closing/math.max(speed,.01)
-        local height=math.abs(me.Y-root.Y)
-        log.speed=closing
-        -- A curved approach can have a smaller radial component at the corner.
-        local corner=close and speed>=35 and closing>=21 and alignment>=.55 and height<=4.8
-        if d>35 or (closing<27 and not corner) then return end
-        local function reject(reason)
-            if now>=(log.nextReject or 0) then
-                log.nextReject=now+.25
-                log.distance=d
-                status(now,"Tracking",string.format("skip=%s speed=%.1f alignment=%.2f dy=%.1f dt=%.3f",reason,speed,alignment,height,dt))
-            end
-        end
-        if height>6 then return reject("height") end
-        if speed>125 or speed*dt>15 then return reject("position jump") end
-        if alignment<.70 and not corner then return reject("sideways") end
-        sample.fast=true
-        local strong=closing>=34 and alignment>=.79
-        if not strong and not corner and not old.fast and d>9 then return reject("await sample") end
-        if d>rush.Range then return end
-        parry.Crouch={Config=rush,Ends=now+rush.Duration,Motion=true,Dash=true,
-            Detail=string.format("dash speed=%.1f alignment=%.2f dt=%.3f",speed,alignment,dt)}
-        parry.DashSample=nil
-        parry.DuckSample=nil
-        return true
-    end
+    -- Only use movement when no animation tracks are available. An ordinary
+    -- swing moves the arm just like a lunge, even while walking.
     function parry.CheckDuck(now)
         local k=parry.Killer
         local me,root=parry.LocalPosition,parry.KillerPosition
         if not abyss() or not k or not me or not root or window.Listening
             or (parry.Crouch and now<parry.Crouch.Ends) then
-            parry.DuckSample,parry.DashSample=nil,nil
+            parry.DashSample=nil
             return
         end
-        if dash(now,k,me,root) or not k.Hand then parry.DuckSample=nil return end
-        local cf,hp=k.Root.CFrame,k.Hand.Position
-        if not cf or not hp then parry.DuckSample=nil return end
-        local f,r,u=cf.LookVector,cf.RightVector,cf.UpVector
-        local dx,dz=me.X-root.X,me.Z-root.Z
-        local d=math.sqrt(dx*dx+dz*dz)
-        local close=d<=7.5
-        if d>config.Range or math.abs(me.Y-root.Y)>4.5 or dx*f.X+dz*f.Z<d*(close and .22 or .54) then
-            parry.DuckSample=nil
+        local x,z=me.X-root.X,me.Z-root.Z
+        local d=math.sqrt(x*x+z*z)
+        if d<=13 then
+            parry.DuckFastUntil=now+.10
+            scheduler.FastUntil=math.max(scheduler.FastUntil or 0,parry.DuckFastUntil)
+        end
+        if parry.DuckTracks or d>35 or math.abs(me.Y-root.Y)>4.8 then
+            parry.DashSample=nil
             return
         end
-        local x,y,z=hp.X-root.X,hp.Y-root.Y,hp.Z-root.Z
-        local front=x*f.X+y*f.Y+z*f.Z
-        local side=x*r.X+y*r.Y+z*r.Z
-        local height=x*u.X+y*u.Y+z*u.Z
-        local old=parry.DuckSample
-        if old and old.id==k.ID and now-old.t<(close and .009 or .022) then return end
-        -- A rigid R6 arm can rotate before its centre moves appreciably.
-        local axis
-        if close and k.PartName=="Right Arm" then
-            local limb=k.Hand.CFrame
-            axis=limb and limb.UpVector
-        end
-        local reachAxis=axis and -(axis.X*f.X+axis.Y*f.Y+axis.Z*f.Z)
-        local tilt=axis and axis.X*u.X+axis.Y*u.Y+axis.Z*u.Z
-        parry.DuckSample={id=k.ID,t=now,front=front,side=side,height=height,reach=reachAxis,tilt=tilt}
-        if not old or old.id~=k.ID or now-old.t>.115 then return end
-        local dt=now-old.t
-        local reach,lift,cross=front-old.front,height-old.height,old.side-side
-        local raised=height>.28 and lift>math.max(.16,dt*4.4) and (reach>.09 or cross>.085)
-        local slash=front>.38 and height>-.28 and cross>math.max(.24,dt*6.2) and reach>-.12
-        local thrust=front>.53 and reach>math.max(.28,dt*6.8) and (height>.19 or lift>.1)
-        local windup=close and reachAxis and old.reach and reachAxis>.32
-            and reachAxis-old.reach>math.max(.13,dt*4.5) and old.tilt-tilt>math.max(.09,dt*3)
-            and (lift>.045 or cross>.05)
-        if raised or slash or thrust or windup then
-            parry.Crouch={Config=config,Ends=now+config.Duration,Motion=true,Detail=windup and "arm windup" or "arm"}
-            parry.DuckSample=nil
-        end
+
+        -- Keep the time of the last distinct position. Restarting the timer
+        -- on identical frames makes batched walking updates look like dashes.
+        local old=parry.DashSample
+        local same=old and old.id==k.ID
+        local dt=same and now-old.t or 0
+        if same and dt>=0 and (dt<.015 or (root.X==old.x and root.Z==old.z)) then return end
+        local sample={id=k.ID,t=now,x=root.X,z=root.Z}
+        parry.DashSample=sample
+        if dt<.015 or dt>.115 then return end
+        local dx,dz=root.X-old.x,root.Z-old.z
+        local distance=math.sqrt(dx*dx+dz*dz)
+        local speed=distance/dt
+        -- Use the same survivor position at both ends of each interval.
+        local before=math.sqrt((me.X-old.x)^2+(me.Z-old.z)^2)
+        local closing=(before-d)/dt
+        log.speed=closing
+        if speed<34 or speed>125 or distance>10 or closing<27 or closing<speed*.72 then return end
+
+        -- Require two or more changes in a consistent direction. Reject
+        -- single corrections and brief forward steps during a normal hit.
+        local aligned=old.dx and dx*old.dx+dz*old.dz>=.86*distance*old.distance
+        sample.dx,sample.dz,sample.distance=dx,dz,distance
+        sample.start=aligned and old.start or old.t
+        sample.travel=(aligned and old.travel or 0)+distance
+        if not aligned or now-sample.start<.045 or sample.travel<1.8 or d>rush.Range then return end
+        parry.Crouch={Config=rush,Ends=now+rush.Duration,Motion=true,Dash=true,
+            Detail=string.format("confirmed dash speed=%.1f approach=%.1f",speed,closing)}
+        parry.DashSample=nil
     end
 
     local function send(now,key,why)
@@ -3051,13 +3164,21 @@ do
             return false
         end
         held=key
+        local c=parry.Crouch
+        if c and not c.Test then
+            parry.DuckRecovery={ID=parry.Killer.ID,Round=world.Round,Track=c.Track,At=now}
+        end
         input.check=now+.07
         input.sent=now
         status(now,"Ctrl sent",why.." | VK="..key.." | kb_crouch="..tostring(attribute(Players.LocalPlayer,"kb_crouch")).." | toggle="..tostring(attribute(Players.LocalPlayer,"crouchtoggle")))
         return true
     end
     ReleaseCrouch=function()
-        if held then keyrelease(held) held=nil end
+        if held then
+            keyrelease(held)
+            held=nil
+            if parry.DuckRecovery then parry.DuckRecovery.At=tick() end
+        end
         manual=nil
         input.check,input.retry,input.retried=nil,nil,nil
     end
@@ -3087,7 +3208,7 @@ do
         end
     end
     function guard.StopCrouch()
-        parry.Crouch,parry.DuckSample,parry.DashSample=nil,nil,nil
+        parry.Crouch,parry.DashSample=nil,nil
         parry.DuckFastUntil=nil
         log.speed,log.distance=0,nil
         ReleaseCrouch()
@@ -3124,11 +3245,11 @@ do
             if not abyss() and not c then label=world.KillerType=="" and "Unknown" or "Other killer"
             elseif distance>rush.Range then label="Too far"
             elseif parry.DuckTracks then label="Ready"
-            elseif parry.Killer.Hand then label="Motion only"
             else label="Dash only" end
             status(now,label,sent and "Ctrl released" or nil)
             return
         end
+        if parry.ReleaseAt then return end
         if held then verify(now) return end
         if input.retry and now<input.retry then return end
         if ctrlDown() or poseFlag()==true then
@@ -3142,7 +3263,7 @@ do
             send(now,input.alt,"alternate Ctrl")
             return
         end
-        local why=c.Detail or (c.Test and "test" or c.Dash and "dash" or c.Motion and "arm" or "animation")
+        local why=c.Detail or (c.Test and "test" or c.Dash and "dash" or "animation")
         if not send(now,input.preferred,why) then
             input.retried=true
             send(now,input.preferred==0x11 and 0xA2 or 0x11,"alternate Ctrl")
@@ -3327,8 +3448,8 @@ local function setupHud()
         end
     end
 
-    local function Place(entry, key, x, y)
-        x, y = math.floor(x + .5), math.floor(y + .5)
+    local function Place(entry, key, x, y, fractional)
+        if not fractional then x, y = math.floor(x + .5), math.floor(y + .5) end
         if entry[key .. "X"] ~= x or entry[key .. "Y"] ~= y then
             entry[key .. "X"], entry[key .. "Y"] = x, y
             entry.Object[key] = Vector2.new(x, y)
@@ -3960,10 +4081,12 @@ local function setupHud()
             if not killer or not world.InRound() or world.LocalTeam~="Survivors" or not near(16) then return end
             if toast.Pending and now-toast.Pending<.18 then return end
             local own=Players.LocalPlayer.Character
-            -- Recovery can look like another swing. Filter before tracking a
-            -- second result so delayed motion cannot replay the same stun.
+            -- A distinct second automatic attempt can score during recovery,
+            -- but only from a fresh, explicit parry signal, never residual motion.
             local last=toast.LastSuccess
-            if last and now-last.time<2.4 and last.owner==keyOf(own) and last.killer==keyOf(killer) then return end
+            local recent=last and now-last.time<2.4 and last.owner==keyOf(own) and last.killer==keyOf(killer)
+            if recent and not automatic then return end
+            toast.RequireParryFlag=recent
             toast.Owner,toast.HP=keyOf(own),nil
             toast.Candidate,toast.ConfirmAt=nil,nil
             local blocked=invalidResult(own)
@@ -4010,6 +4133,7 @@ local function setupHud()
             if not toast.Enabled and not particlesEnabled() then toast.Pending=nil return end
             local down=ismouse2pressed and ismouse2pressed() or iskeypressed(2)
             local manual=down and not toast.Down and not window.Listening and isrbxactive()
+                and now>=(window.ParryMouseUntil or 0)
             toast.Down=down
             if manual and not toast.Pending and near(16) then
                 local ok,item=pcall(parry.ReadItem,Players.LocalPlayer)
@@ -4044,7 +4168,11 @@ local function setupHud()
                     elseif f>.35 and (old.s-s>.56 or f-old.f>.7) then toast.Strike=true end
                 end)
             end
-            if changed>0 and age<=1.25 then reason="flags" end
+            if toast.RequireParryFlag then
+                reason=nil
+                -- Parried/ParrySuccess bits on the character or player.
+                if age<=1.25 and (changed%32>=8 or changed>=64) then reason="flags" end
+            elseif changed>0 and age<=1.25 then reason="flags" end
             -- A hit can immobilize the attacker before Knocked replicates.
             -- Commit sound, counter and drawing together only after rechecking.
             if reason and not toast.Candidate and age<=2.12 then
@@ -4435,7 +4563,6 @@ Zombie="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000
             if q.fit then
                 if timeText then y-=step*.5 end
             else
-                x,y=math.floor(q.x+.5)-w*.5,math.floor(q.y+.5)-h*.5
                 local right,bottom=frame.HalfWidth*2-w,frame.HalfHeight*2-h
                 if right<0 or bottom<0 then return end
                 x,y=math.clamp(x,0,right),math.clamp(y,0,bottom)
@@ -5096,8 +5223,8 @@ Zombie="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000
     local function TagPoint(entry)
         local p=entry.Part.Position
         if not p then return end
-        local screen,visible=WorldToScreen(Vector3.new(p.X,p.Y+entry.Offset,p.Z))
-        if screen and visible then return screen.X,screen.Y end
+        local x,y=Project(p.X,p.Y+entry.Offset,p.Z)
+        if x and x>=0 and x<=frame.HalfWidth*2 and y>=0 and y<=frame.HalfHeight*2 then return x,y end
     end
     local function Allowed(kind)
         if not weaponTags.Dagger and not weaponTags.Pistol then return true end
@@ -5132,9 +5259,9 @@ Zombie="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000
                         local half=slot.Width/2
                         if frame.HalfWidth and frame.HalfWidth>half then x=math.clamp(x,half,frame.HalfWidth*2-half) end
                         y=math.max(y,28)
-                        Place(slot[1],"Position",x-half,y-28)
-                        Place(slot[2],"Position",x-half+7,y-24)
-                        Place(slot[3],"Position",x+10,y-16)
+                        Place(slot[1],"Position",x-half,y-28,true)
+                        Place(slot[2],"Position",x-half+7,y-24,true)
+                        Place(slot[3],"Position",x+10,y-16,true)
                         for _,e in ipairs(slot) do Show(e,true) end
                     end
                 end
@@ -5418,9 +5545,17 @@ local function Render()
     end
     parry.Ring.Visible=false
     local sample=tick()
+    frame.Ready=false
     guard.Try("CameraUpdate",UpdateCamera,sample)
-    frame.Ready=frame.ViewTime~=nil and frame.ViewMap==world.MapAddress
-        and sample>=frame.ViewTime and sample-frame.ViewTime<=.045
+    if not frame.Ready then
+        guard.Try("CameraRetry",UpdateCamera,sample)
+        if not frame.Ready then
+            -- Bridge only one missed sample, never across a map change.
+            frame.Ready=not frame.Missed and frame.ViewTime~=nil and frame.ViewMap==world.MapAddress
+                and sample>=frame.ViewTime and sample-frame.ViewTime<=.03
+            frame.Missed=true
+        end
+    end
     if frame.Ready and world.MapAddress and not vault.Scanning then
         if options.bPalletESP then
             for _, entry in trackers.Pallets.Entries do
@@ -5436,7 +5571,6 @@ local function Render()
                     local color = GeneratorColor(entry)
                     local alert=options.Icons.Gen and entry.AlertUntil and tick()<entry.AlertUntil
                         and not entry.Completed and (options.Modern or options.ESP.InRange(entry.Pose.CX,entry.Pose.CY,entry.Pose.CZ))
-                    entry.Pose.StaticGen=true
                     local edges=Highlight(entry.Pose, color, true,nil,nil,alert)
                     if (options.Modern and options.Icons.Gen) or (not options.Modern and entry.Text~="") then
                         DrawLabel(entry.Pose, entry.Text, color,entry,edges)
@@ -5549,7 +5683,6 @@ AddJob("Main", false, function()
                     mapAddress=address
                     world.Round=(world.Round or 0)+1
                     world.NextKillerType,world.NextRefresh=0,0
-                    frame.NextLens=0
                     weaponTags.Targets,weaponTags.Next={},0
                 end
                 -- Respawning must not tear down geometry that is still on screen.
@@ -5788,10 +5921,11 @@ if not parry.HasTracks() then
 end
 AddJob("Parry", true, function()
     while Running() do
+        if parry.ReleaseAt and tick()>=parry.ReleaseAt then guard.ReleaseParry() end
         if not (options.bAutoParry or options.bShowParryRange or options.bAutoCrouch) or not isrbxactive() then
+            guard.ReleaseParry()
             parry.Attack, parry.Crouch, parry.KillerPosition, parry.Killer, parry.LocalRoot, parry.NextRefresh = nil, nil, nil, nil, nil, 0
             guard.StopCrouch()
-            table.clear(parry.History)
             Sleep(.1)
         else
             local now=tick()
@@ -5801,7 +5935,10 @@ AddJob("Parry", true, function()
             if active then
                 local fastDuck=options.bAutoCrouch and now<(parry.DuckFastUntil or 0)
                 Sleep((fastDuck or (options.bAutoParry and parry.Killer.Path)) and 1/120 or 1/60)
-            else Sleep(.15) end
+            else
+                local waitFor=math.clamp(parry.NextRefresh-now,.025,.15)
+                Sleep(parry.ReleaseAt and .01 or waitFor)
+            end
         end
     end
 end)
@@ -6025,68 +6162,6 @@ end
 setupVault()
 
 local function setupMovement()
-    local keyS = 0x53
-    local autoRotateOffset = tonumber(O.Humanoid and O.Humanoid.AutoRotate)
-    local rotationOffset = tonumber(O.Primitive and O.Primitive.Rotation)
-    local turnThreshold = math.cos(math.rad(1))
-
-    local function FaceCamera(rootAddress)
-        local camera = workspace.CurrentCamera
-        if not camera or not rotationOffset or not rootAddress then return end
-        local look = camera.CFrame.LookVector
-        local length = math.sqrt(look.X * look.X + look.Z * look.Z)
-        if length < .01 then return end
-        local dx, dz = look.X / length, look.Z / length
-        local primitive = memory_read("uintptr_t", rootAddress + primitiveOffset)
-        if not Valid(primitive) then return end
-        local rotation = primitive + rotationOffset
-        local currentX, currentZ = -memory_read("float", rotation + 8), -memory_read("float", rotation + 32)
-        if currentX * dx + currentZ * dz > turnThreshold then return end
-        local matrix = {-dz, 0, -dx, 0, 1, 0, dx, 0, -dz}
-        for i = 1, 9 do memory_write("float", rotation + (i - 1) * 4, matrix[i]) end
-    end
-
-    AddJob("Moonwalk", true, function()
-        if not autoRotateOffset then
-            print("[MatchaVD] moonwalk: no Humanoid.AutoRotate offset, moonwalk off")
-            return
-        end
-        local humanoid, root, character, nextLookup = nil, nil, nil, 0
-        local disabled = false
-
-        local function Restore()
-            if disabled and humanoid and guard.SameServer() then memory_write("byte", humanoid + autoRotateOffset, 1) end
-            disabled = false
-        end
-
-        while Running() do
-            local now = tick()
-            if now >= nextLookup then
-                nextLookup = now + .5
-                local current = Players.LocalPlayer.Character
-                local address = current and current.Address
-                if address ~= character then
-                    disabled, character = false, address
-                    local found = current and current:FindFirstChild("Humanoid")
-                    local rootPart = current and current:FindFirstChild("HumanoidRootPart")
-                    humanoid, root = found and found.Address, rootPart and rootPart.Address
-                end
-            end
-            if moonwalk.Enabled and moonwalk.Mode == "Blatant" and humanoid and isrbxactive() and iskeypressed(keyS) and guard.SameServer() then
-                if memory_read("byte", humanoid + autoRotateOffset) == 1 then
-                    memory_write("byte", humanoid + autoRotateOffset, 0)
-                end
-                disabled = true
-                FaceCamera(root)
-                Sleep(1 / 60)
-            else
-                Restore()
-                Sleep(if moonwalk.Enabled then 1 / 60 else .25)
-            end
-        end
-        Restore()
-    end)
-
     moonwalk.KeyHeld = function()
         local key = if moonwalk.Window then moonwalk.Window:get("vd_moonwalk_kb") else moonwalk.DefaultKey
         if not key or key == 0 or (moonwalk.Window and moonwalk.Window.Listening) then return false end
@@ -6096,7 +6171,7 @@ local function setupMovement()
     task.spawn(function()
         local keys, side, held = {0x41, 0x44}, 1, nil
         while Running() do
-            if moonwalk.Enabled and moonwalk.Mode == "Legit" and moonwalk.KeyHeld() and guard.SameServer() then
+            if moonwalk.Enabled and moonwalk.KeyHeld() and guard.SameServer() then
                 local key = keys[side]
                 side = 3 - side
                 keypress(key)
@@ -6128,9 +6203,6 @@ window:bind("Auto crouch (against Abysswalker)",function(v)
     if not v then guard.StopCrouch() else window.CrouchStatus="Waiting" end
 end)
 window:bind("Moonwalk", function(v) moonwalk.Enabled = v end)
-window:bind("Moonwalk mode", function(v)
-        moonwalk.Mode = if v == "Legit" then "Legit" else "Blatant"
-    end)
 window:bind("Moonwalk bind", "vd_moonwalk_kb")
 window:bind("Hide flashlight blind", function(v) world.Blind.Enabled = v end)
 window:bind("China hat",function(v) options.Fun.Hat=v end)
@@ -6147,7 +6219,7 @@ window:bind("Killer prediction (s)", function(v)
         parryTuning.Prediction = math.clamp(tonumber(v) or .06, 0, .5)
     end)
 window:bind("Range (studs)", function(v)
-        parryTuning.Range = math.clamp(tonumber(v) or 6.9, 2, 15)
+        parryTuning.Range = math.clamp(tonumber(v) or 10, 2, 15)
     end)
 window:bind("Humanize (max ms)", function(v)
         parryTuning.HumanizeMs = math.clamp(tonumber(v) or 0, 0, 200)
@@ -6350,7 +6422,6 @@ local artwork={
     ["knob"]="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\009\000\000\000\009\008\006\000\000\000\224\145\006\016\000\000\000\150\073\068\065\084\120\218\141\144\049\014\002\065\012\003\179\155\226\036\074\062\125\159\184\127\220\139\182\002\209\199\074\050\052\135\132\168\112\099\201\158\198\054\051\051\096\171\170\061\051\151\164\204\204\085\085\059\176\153\153\217\090\235\038\233\004\168\042\036\081\085\000\072\058\215\090\055\139\136\029\032\034\020\017\045\137\136\232\136\208\149\239\067\210\099\206\121\175\170\049\198\024\118\009\192\221\233\238\215\200\076\170\202\190\122\251\002\205\221\109\118\247\211\221\027\224\007\192\221\187\187\159\019\056\220\125\154\089\126\192\203\211\221\039\112\252\183\238\159\159\222\068\071\209\156\255\000\154\253\000\000\000\000\073\069\078\068\174\066\096\130",
     ["profile"]="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\037\000\000\000\037\008\006\000\000\000\197\158\032\003\000\000\005\079\073\068\065\084\120\218\213\152\079\108\020\117\020\199\223\123\191\223\204\048\219\046\221\110\049\252\145\042\098\075\177\176\109\192\232\013\055\209\192\193\011\145\101\136\127\240\102\076\228\198\065\019\079\147\158\076\032\129\091\185\120\211\168\097\118\106\008\009\077\074\052\225\108\132\072\194\240\087\160\096\072\160\101\187\101\233\014\059\243\155\223\243\208\105\041\181\130\016\218\197\151\204\105\242\155\249\228\189\111\190\191\247\030\194\147\131\092\215\133\129\129\001\013\000\224\056\078\158\136\222\099\078\222\085\074\191\169\148\122\069\169\228\037\068\032\102\208\082\138\049\041\229\013\041\233\119\068\241\171\214\250\023\207\243\042\000\000\174\235\210\192\192\000\000\128\126\220\015\241\113\047\029\199\017\158\231\037\000\000\123\246\236\121\139\153\063\107\052\026\239\135\225\131\181\245\048\132\122\061\132\168\017\065\172\020\048\051\032\034\024\082\130\105\153\144\201\216\144\177\109\176\237\101\127\089\150\117\002\017\191\061\122\244\232\111\243\191\251\084\080\051\007\119\238\220\185\206\052\229\055\097\216\248\112\162\122\015\238\222\173\064\024\134\204\204\026\231\196\204\057\158\019\136\072\182\109\099\071\071\030\218\115\203\193\182\173\159\162\072\125\125\236\216\177\235\143\003\019\011\129\186\174\075\131\131\131\122\247\238\221\159\048\243\208\216\088\229\237\107\215\111\240\196\068\085\107\173\145\136\080\008\065\068\015\153\230\060\040\196\244\123\068\068\165\020\087\171\147\186\050\081\069\068\042\100\050\246\222\205\155\055\223\042\151\203\127\184\174\075\167\078\157\122\098\166\208\113\028\242\060\047\041\149\074\007\026\081\244\229\213\171\163\080\171\213\148\097\024\018\017\129\153\225\105\099\230\092\028\199\042\155\205\202\245\235\095\005\203\052\015\250\190\255\085\154\049\013\000\188\016\212\044\208\174\093\031\124\087\175\063\216\123\233\242\021\149\036\044\164\020\248\044\048\011\193\041\149\176\016\152\108\232\238\146\153\204\178\239\135\134\126\254\116\062\216\108\249\138\197\162\060\113\226\068\082\042\149\014\212\235\225\023\231\207\095\138\017\209\016\226\249\000\205\234\069\016\050\051\141\221\025\143\115\185\182\045\253\253\253\045\229\114\121\164\088\044\202\209\209\081\061\011\229\056\142\072\129\062\138\162\232\208\133\139\151\099\068\148\068\136\207\145\231\161\199\016\002\032\082\165\050\161\058\242\237\219\010\133\194\165\225\225\225\179\142\227\136\032\008\024\083\239\096\199\113\214\068\081\116\238\242\149\107\217\169\169\041\144\082\018\047\006\209\035\165\084\186\165\165\005\186\187\094\171\153\166\185\201\243\188\091\174\235\034\005\065\128\000\192\073\162\014\087\042\213\182\090\173\166\023\027\040\181\014\144\082\082\173\086\211\149\074\181\045\073\212\097\000\224\032\008\166\253\165\084\042\109\105\052\026\167\207\095\184\156\048\179\128\037\014\068\076\222\216\216\045\044\203\218\234\251\254\025\074\185\247\085\171\247\032\142\099\158\227\131\075\005\004\113\028\115\181\122\015\000\120\223\140\013\180\133\097\120\241\202\159\215\087\054\026\013\198\165\166\074\111\001\203\178\176\235\245\117\183\109\219\238\033\098\222\209\104\068\043\195\048\212\205\000\074\179\133\097\024\234\070\035\090\073\204\059\040\214\122\123\189\030\066\122\087\065\147\160\128\153\185\094\015\033\214\122\059\049\243\214\122\024\194\116\150\024\154\019\012\136\136\245\048\004\102\222\074\074\169\206\040\138\000\113\113\140\242\191\105\106\186\132\081\020\129\082\170\147\180\214\043\226\056\134\102\233\105\174\174\226\056\006\173\245\010\002\000\130\023\043\136\158\212\154\054\033\052\017\209\184\097\024\192\220\044\069\061\244\042\195\048\128\136\198\073\074\121\211\052\205\212\018\154\165\167\105\040\211\052\065\074\121\147\016\241\116\198\182\211\076\053\075\235\211\062\149\177\109\064\196\211\100\016\157\204\100\236\212\018\184\089\165\003\068\196\076\198\006\131\232\036\105\196\017\203\050\111\219\182\077\205\210\021\051\179\109\219\100\089\230\109\141\056\066\158\231\077\090\150\121\124\069\071\030\146\036\073\154\209\037\036\073\146\172\232\200\131\101\153\199\061\207\155\076\061\010\007\115\185\229\096\024\198\146\151\144\153\193\048\012\204\229\150\003\000\014\002\000\144\227\056\194\247\253\051\166\105\120\107\086\175\018\113\028\171\165\202\086\218\075\169\053\171\087\009\211\052\060\223\247\207\056\142\035\168\183\183\151\001\000\133\144\251\243\249\220\100\054\155\037\165\148\094\108\176\153\030\061\155\205\082\062\159\155\020\066\238\007\000\236\237\237\101\156\059\162\167\211\204\015\231\130\139\049\051\047\218\052\131\008\160\053\051\034\170\077\189\061\134\105\154\031\251\190\255\227\012\135\000\000\008\130\128\139\197\162\028\030\030\062\091\040\020\090\150\103\179\219\198\238\140\043\064\020\068\244\220\051\164\053\131\078\180\218\216\211\109\216\246\178\131\190\239\031\158\153\059\031\025\070\071\071\071\217\113\028\081\046\151\071\250\250\010\093\185\092\219\150\074\165\162\146\068\163\016\132\207\175\100\009\019\097\178\177\167\219\152\158\144\135\246\165\115\167\094\112\193\017\004\001\164\194\247\251\251\251\091\242\249\246\109\083\083\117\012\195\080\165\011\139\103\134\001\000\136\227\088\181\182\182\138\013\027\186\200\182\151\029\156\001\154\191\075\248\199\056\021\004\001\184\174\075\071\142\028\025\233\235\235\187\210\222\222\246\142\101\090\173\247\239\079\113\028\199\115\215\063\240\111\140\136\015\065\152\153\149\082\090\008\129\157\107\095\022\157\107\215\140\155\166\249\185\239\251\135\210\237\014\195\188\150\247\133\220\079\253\191\054\121\205\220\121\254\013\071\232\083\175\020\198\028\086\000\000\000\000\073\069\078\068\174\066\096\130",
     ["lights"]="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\035\000\000\000\009\008\006\000\000\000\184\238\149\009\000\000\002\121\073\068\065\084\120\218\205\148\189\110\027\071\020\070\207\157\093\114\119\037\122\037\011\084\220\068\069\220\089\047\161\168\032\044\024\006\092\164\087\145\034\157\074\149\006\185\207\160\214\149\084\167\112\099\056\112\067\189\068\220\185\113\082\056\020\020\254\152\090\206\238\236\126\041\040\043\022\224\007\240\052\003\092\220\051\119\006\056\223\024\128\078\078\146\202\047\070\018\199\013\060\138\224\147\140\243\052\121\048\178\179\051\047\048\003\001\072\152\025\210\155\163\100\213\235\140\012\253\207\096\231\233\231\122\100\207\222\250\047\125\000\008\195\208\201\155\147\132\031\186\035\147\142\005\143\012\062\201\236\156\127\170\209\217\179\051\111\127\255\246\124\035\015\059\191\247\178\244\168\244\158\032\017\155\145\037\093\150\222\191\187\158\149\047\246\246\247\061\069\033\004\140\134\246\241\233\159\201\206\234\230\245\230\086\119\080\046\106\066\035\226\200\200\030\116\088\206\170\119\215\233\198\139\189\063\246\061\163\066\006\012\071\067\155\063\157\039\222\233\117\150\103\003\191\088\161\070\088\100\164\121\074\057\045\223\214\157\155\095\092\030\118\094\246\178\244\104\081\150\117\144\100\064\144\180\040\125\181\153\109\012\182\243\244\212\138\162\101\120\016\049\062\136\172\040\218\237\213\242\116\179\159\014\022\083\095\133\070\050\131\208\072\139\169\175\054\251\233\096\123\181\092\051\227\131\104\056\030\070\069\081\180\021\237\105\175\223\027\148\211\155\074\141\132\129\026\169\252\183\172\179\135\027\071\157\042\123\105\139\095\143\039\177\179\157\122\125\166\113\187\036\181\089\028\179\010\205\135\222\222\079\079\040\138\006\001\227\131\232\179\054\223\167\221\232\113\233\027\204\204\221\099\146\136\085\213\124\232\217\242\009\063\095\054\006\012\199\195\232\042\157\190\143\146\248\113\088\133\123\012\066\022\155\212\180\215\206\057\235\215\146\251\250\034\000\152\089\045\057\096\119\054\255\043\055\144\025\154\037\073\014\182\091\007\185\181\074\247\161\219\250\238\044\073\114\051\132\161\121\066\014\236\170\110\191\049\007\083\104\157\057\215\119\109\171\171\142\089\171\091\065\249\234\153\029\179\022\152\108\229\063\206\005\038\097\091\222\207\065\147\078\108\045\232\062\131\116\091\159\108\121\063\151\048\132\229\158\057\048\177\142\251\198\028\100\177\107\213\182\087\014\120\149\038\137\067\010\095\026\215\187\133\056\073\156\076\023\086\020\225\206\153\195\203\032\184\136\243\174\091\235\117\151\050\001\033\206\187\078\112\097\135\151\225\206\153\195\034\032\046\210\060\115\064\064\119\041\019\016\210\060\115\136\087\223\085\154\236\123\250\103\254\003\071\148\209\102\138\056\147\133\000\000\000\000\073\069\078\068\174\066\096\130",
-    ["move"]="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\019\000\000\000\019\008\006\000\000\000\114\080\054\204\000\000\003\030\073\068\065\084\120\218\157\084\075\111\027\085\020\062\231\206\141\099\167\202\067\081\018\171\072\081\017\162\015\053\171\104\100\059\003\194\108\064\176\065\069\093\180\253\005\176\009\160\182\236\042\008\008\129\216\080\118\020\214\221\160\136\013\015\169\202\106\134\122\230\220\059\227\145\044\069\009\118\140\173\068\066\001\146\077\162\132\196\178\241\204\097\227\009\035\161\134\192\183\186\186\143\115\190\243\125\231\030\128\083\176\188\188\108\000\000\044\045\045\101\000\000\152\089\192\255\065\024\134\067\000\000\149\074\229\122\163\209\248\153\136\022\001\000\108\219\150\255\041\080\194\136\136\110\212\235\117\174\213\106\220\106\181\088\041\117\039\125\254\175\072\050\087\042\149\027\245\122\157\171\213\234\183\068\244\171\214\250\193\198\198\006\019\209\237\051\049\076\074\243\060\239\185\173\173\045\014\130\224\035\165\084\062\008\130\200\182\237\041\173\245\027\219\219\219\236\121\222\173\244\253\004\152\044\152\089\032\098\236\056\206\197\092\046\119\040\165\124\217\052\205\135\174\235\094\054\012\163\129\136\115\011\011\011\063\041\165\110\245\251\253\128\153\101\185\092\110\038\239\000\000\068\146\001\017\099\215\117\111\230\243\249\102\191\223\191\100\154\230\067\219\182\165\148\210\224\001\108\219\150\150\101\125\029\199\049\143\143\143\055\180\214\239\034\098\124\082\114\098\183\235\186\055\007\026\125\156\166\174\148\122\154\136\098\034\122\054\045\190\082\234\157\118\187\125\098\010\051\011\100\102\212\090\095\159\152\152\248\230\224\224\224\251\227\227\227\183\051\153\076\214\048\012\017\069\081\204\204\207\008\033\126\096\230\210\240\240\112\051\147\201\136\040\138\120\127\127\255\143\108\054\251\222\244\244\244\251\187\187\187\111\173\172\172\124\129\097\024\142\244\122\189\223\115\185\220\185\078\167\179\099\024\198\249\056\142\129\153\249\068\088\068\004\128\046\051\099\106\079\002\192\182\016\226\188\148\082\050\243\005\097\154\102\007\000\238\141\142\142\010\068\252\174\215\235\093\064\196\057\068\156\099\230\171\204\092\098\230\030\034\126\040\132\120\013\000\174\025\134\113\141\153\203\113\028\175\204\204\204\200\110\183\251\041\000\252\118\162\153\082\234\078\179\217\100\173\245\155\105\205\214\214\214\050\068\212\037\162\231\211\251\068\244\234\250\250\250\159\065\016\124\054\208\012\069\226\134\101\089\247\247\246\246\238\230\243\249\047\137\232\197\164\049\227\056\062\007\000\096\024\198\104\210\087\142\227\092\156\156\156\124\116\116\116\244\160\088\044\222\077\220\252\071\159\249\190\095\062\060\060\220\024\027\027\187\082\044\022\127\172\213\106\019\157\078\103\007\017\095\183\044\235\145\235\186\047\068\081\212\026\025\025\185\092\040\020\156\068\071\068\252\123\010\032\098\028\134\225\080\169\084\122\156\205\102\047\077\077\077\057\068\180\056\063\063\191\143\136\146\153\119\060\207\123\101\118\118\246\177\148\242\165\066\161\224\216\182\045\017\145\017\145\079\251\082\168\181\190\221\110\183\217\247\253\015\136\232\023\173\245\087\171\171\171\092\173\086\063\103\102\017\134\225\080\218\221\039\034\109\074\171\213\098\223\247\251\155\155\155\236\251\254\253\193\124\019\105\137\206\060\061\136\104\177\209\104\236\041\165\062\025\036\050\206\196\232\073\012\093\215\125\042\177\255\180\064\127\001\166\233\235\248\202\101\165\249\000\000\000\000\073\069\078\068\174\066\096\130",
     ["93_28_23"]="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\074\000\000\000\022\008\006\000\000\000\103\156\010\253\000\000\001\039\073\068\065\084\120\218\237\217\049\074\067\065\016\198\241\111\102\007\030\219\005\002\105\222\041\130\036\057\134\130\188\194\051\088\089\071\043\237\061\072\016\188\070\008\146\083\188\198\106\155\176\008\179\051\086\130\022\202\043\133\204\255\008\063\118\182\152\161\097\024\210\110\183\107\155\205\230\026\192\157\170\094\184\123\007\128\112\158\057\017\125\136\200\027\128\231\253\126\255\050\012\067\034\000\088\173\086\247\102\246\088\074\065\173\021\238\142\115\142\136\144\115\198\108\054\003\051\063\028\014\135\039\090\175\215\151\173\181\215\113\028\077\085\157\153\019\034\152\089\019\017\234\251\158\083\074\087\002\096\091\074\113\085\117\017\073\231\254\154\190\018\145\164\170\173\148\226\243\249\124\043\170\186\172\181\018\051\007\210\247\143\202\029\204\156\106\173\080\213\037\003\144\000\250\027\012\128\112\080\076\043\160\002\042\160\002\042\160\002\042\160\162\128\010\168\128\250\047\080\074\068\033\129\223\119\083\000\148\069\228\152\115\118\051\107\001\246\019\200\204\090\206\217\069\228\152\250\190\127\239\186\238\230\116\058\065\085\141\136\098\028\001\180\214\154\136\208\098\177\096\102\190\141\085\240\212\085\112\028\023\048\233\184\240\009\146\041\160\034\191\040\194\187\000\000\000\000\073\069\078\068\174\066\096\130",
     ["93_28_34"]="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\074\000\000\000\022\008\006\000\000\000\103\156\010\253\000\000\001\054\073\068\065\084\120\218\237\217\049\078\003\065\012\064\081\123\060\206\070\154\062\082\138\116\041\210\070\092\099\035\144\208\022\156\129\138\058\080\065\207\065\034\036\138\189\006\202\005\114\130\233\082\076\177\241\120\077\133\004\005\040\037\082\252\143\240\052\158\194\198\174\235\104\183\219\105\219\182\183\033\132\135\097\024\174\198\113\108\000\000\225\050\179\016\194\208\052\205\199\056\142\175\125\223\191\117\093\071\008\000\208\182\237\163\136\060\231\156\161\148\002\102\006\151\028\034\066\074\009\102\179\025\048\243\083\223\247\047\184\217\108\174\079\167\211\251\225\112\024\069\196\136\136\192\003\085\085\102\198\229\114\025\038\147\201\077\084\213\109\206\217\068\196\152\153\046\253\053\125\197\204\036\034\154\115\182\249\124\190\141\181\214\117\041\005\137\200\145\190\127\084\102\064\068\084\074\129\090\235\058\152\089\116\160\191\193\204\044\006\167\056\047\135\114\040\135\114\040\135\114\040\135\242\028\202\161\028\234\095\064\033\098\069\068\151\128\223\119\083\136\088\067\140\113\159\082\050\085\085\007\251\009\164\170\154\082\178\024\227\158\086\171\085\158\078\167\119\199\227\017\068\100\068\068\031\071\000\168\181\042\051\227\098\177\008\204\124\239\171\224\115\087\193\126\092\128\179\142\011\159\123\138\175\133\153\135\110\013\000\000\000\000\073\069\078\068\174\066\096\130",
     ["228_31_25"]="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000\000\182\000\000\000\025\008\006\000\000\000\156\186\212\063\000\000\001\148\073\068\065\084\120\218\237\220\049\110\026\081\016\006\224\153\225\189\151\021\018\090\009\004\138\068\147\014\055\148\020\080\184\160\226\006\169\082\184\054\242\097\124\001\023\169\114\137\020\046\076\129\148\058\190\129\181\008\173\086\032\004\239\045\051\041\226\210\007\240\174\254\239\008\191\126\141\166\153\097\034\018\034\082\034\242\243\249\252\065\085\127\212\117\125\099\102\129\136\152\000\062\047\099\230\232\156\251\043\034\063\055\155\205\035\017\037\034\018\038\034\154\205\102\095\069\228\215\249\124\190\061\028\014\020\099\036\051\067\108\240\233\049\051\133\016\168\215\235\081\150\101\207\170\250\125\187\221\190\241\106\181\250\178\223\239\127\159\078\167\197\110\183\075\204\236\152\025\147\026\154\051\182\255\171\135\195\161\239\118\187\047\131\193\096\233\202\178\092\167\148\022\069\081\036\231\156\071\076\208\192\169\205\068\228\139\162\072\227\241\120\081\150\229\090\204\236\174\170\042\021\145\014\034\130\038\019\145\078\085\085\106\102\119\046\165\052\137\049\010\182\015\104\193\228\150\024\035\165\148\038\194\204\014\145\064\203\010\238\004\049\064\043\215\018\068\000\040\054\000\138\013\128\098\003\160\216\000\040\054\160\216\000\040\054\000\138\013\128\098\003\160\216\000\031\022\219\204\106\196\000\212\174\195\131\090\188\247\175\033\004\053\051\069\036\208\240\066\107\008\065\189\247\175\194\204\079\121\158\139\170\094\017\013\052\153\170\094\243\060\023\102\126\234\076\167\211\063\151\203\101\025\066\248\118\060\030\211\251\222\141\171\003\104\212\205\163\170\214\163\209\200\103\089\246\210\239\247\239\113\165\014\212\202\043\117\252\021\129\054\254\021\249\007\210\135\193\012\116\240\227\001\000\000\000\000\073\069\078\068\174\066\096\130",
@@ -6490,9 +6561,9 @@ local function badge(x,y,r,red,green,blue,rim)
     end
     badges[#badges+1]={round(x*scale),round(y*scale),runs}
 end
-local function drawBadges()
+local function drawBadges(anonymous)
     local lights=sprite("lights",15,15,44,11,7)
-    local avatar=sprite("profile",34,553,46,46,7)
+    local avatar=not anonymous and sprite("profile",34,553,46,46,7)
     if lights and avatar then return end
     if #badges==0 then
         badge(20,20,5,243,99,94)
@@ -6530,14 +6601,13 @@ local pages={
     {"toggle","Auto drop pallet on killer",false},
     {"toggle","Auto crouch (against Abysswalker)",false},
     {"toggle","Moonwalk",false},
-    {"dropdown","Moonwalk mode","Blatant",{"Blatant", "Legit"}},
     {"keybind","Moonwalk bind",5},
     {"toggle","Hide flashlight blind",false},
 },{"React parry",
     {"toggle","React parry",false},
     {"keybind","Parry bind","F3"},
     {"slider","Killer prediction (s)",.06,0,.5,.01},
-    {"slider","Range (studs)",6.9,2,15,.1},
+    {"slider","Range (studs)",10,2,15,.1},
     {"slider","Humanize (max ms)",0,0,200,1},
 },{"Veil",
     {"toggle","Veil aimbot",false},
@@ -6588,10 +6658,9 @@ local pages={
 pages[1][1][1]="General"
 local names={"Main","Visual","Colors","Fun","Settings"}
 local waves={"toggle","Smoke effect",true}
-local avatarSwitch={"toggle","Show avatar",true}
+local anonymousMode={"toggle","Anonymous mode",false}
 local hotkeys={
     {"keybind","Show / hide","F1"},
-    {"keybind","Keyboard cursor","F2"},
     {"keybind","Unload","End"},
 }
 local keyNames={
@@ -6643,7 +6712,7 @@ local tabs={
             {"slider","Effect duration",0,0,5,.05},
             {"slider","Effect transparency",-1,-1,100,1}},
     },
-    {{"Interface",glass,waves,avatarSwitch,{"toggle","Startup logo",true},{"toggle","FOV changer",false},{"slider","Camera FOV",90,40,120,1},{"button","Reset settings"}},{"Shortcuts",hotkeys[1],hotkeys[2],hotkeys[3]}}
+    {{"Interface",glass,waves,anonymousMode,{"toggle","Startup logo",true},{"toggle","FOV changer",false},{"slider","Camera FOV",90,40,120,1},{"button","Reset settings"}},{"Shortcuts",hotkeys[1],hotkeys[2]}}
 }
 if type(beep)=="function" or (type(writefile)=="function" and (type(playsound)=="function" or type(play_sound)=="function")) then
     table.insert(tabs[4][1],#tabs[4][1],{"toggle","Parry sound",true})
@@ -6668,8 +6737,7 @@ local short={
     ["Approach angle"]="Angle (deg)",
     ["Highlight render distance"]="Distance",
     ["Cure zombie skeleton ESP"]="Cure zombies",
-    ["Moonwalk bind"]="Key (Legit)",
-    ["Moonwalk mode"]="Mode",
+    ["Moonwalk bind"]="Key",
     ["Pallet ESP"]="Pallets",
     ["Window ESP"]="Windows",
     ["Gift ESP"]="Gifts",
@@ -6686,7 +6754,6 @@ local short={
     ["Show items"]="Show player items",
     ["Show / hide"]="Toggle menu",
 
-    ["Keyboard cursor"]="Cursor mode",
     ["Always fast vault"]="Fast vault",
     ["Camera FOV"]="Field of view",
     ["Hide flashlight blind"]="Block flashlight blind",
@@ -6797,6 +6864,9 @@ local function loadConfig()
     if type(data)~="string" or data:sub(1,9)~="ROPE-UI-1" then return end
     local values={}
     for k,v in data:gmatch("([^=\r\n]+)=([^\r\n]+)") do values[k]=v end
+    if values["Settings.Anonymous mode"]==nil and values["Settings.Show avatar"]=="false" then
+        values["Settings.Anonymous mode"]="true"
+    end
     values["Settings.Startup logo"]=values["Settings.Startup logo"] or values["Settings.Startup animation"]
     if values["Fun.Parry burst"]=="Off" then
         values["Fun.Parry particles"]=values["Fun.Parry particles"] or "false"
@@ -6880,7 +6950,7 @@ function district.assignKey(row,k)
     end
     for _,r in ipairs(hotkeys) do
         if r~=row and keyCode(r[3])==keyCode(label) then
-            if row==hotkeys[1] or row==hotkeys[2] or row==hotkeys[3] then
+            if row==hotkeys[1] or row==hotkeys[2] then
                 r[3]=row[3]
             else
                 cfg.keyError=label.." already used by "..(short[r[2]] or r[2])
@@ -6920,7 +6990,8 @@ function district:pollParryBind(enabled)
     local k=keyCode(self.rows["Parry bind"][3])
     local down=k~=0 and iskeypressed(k)
     -- Consume keys held through capture, focus changes or a settings reset.
-    if enabled and self.parryKey==k and down and not self.parryDown then
+    local automatic=k==2 and tick()<(self.ParryMouseUntil or 0)
+    if enabled and not automatic and self.parryKey==k and down and not self.parryDown then
         local toggle=self.rows["React parry"]
         toggle[3]=not toggle[3]
         self.ParryNotice={At=tick(),On=toggle[3]}
@@ -6995,6 +7066,7 @@ local function startWhenReady()
 end
 
 local function fetchAvatar()
+    if stopped or anonymousMode[3] then return end
     local ok,result=pcall(function()
         local http=service("HttpService")
         local uid
@@ -7008,10 +7080,11 @@ local function fetchAvatar()
         assert(uid and uid>0)
         local url="https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds="..string.format("%.0f",uid).."&size=150x150&format=Png&isCircular=true"
         for attempt=1,3 do
-            if stopped then return end
+            if stopped or anonymousMode[3] then return end
             local meta=http:JSONDecode(httpget(url)).data[1]
             local link=meta.imageUrl
             if type(link)=="string" and link:match("^https://[%w%-]+%.rbxcdn%.com/") then
+                if stopped or anonymousMode[3] then return end
                 local bytes=httpget(link)
                 if bytes and #bytes>100 and bytes:sub(2,4)=="PNG" then return bytes end
             end
@@ -7075,33 +7148,23 @@ local function leftPressed()
     pcall(function() held=iskeypressed(0x01)==true end)
     return held
 end
-local cursorParts={}
-local function showCursor(draw)
-    for i=1,2 do
-        local d=cursorParts[i]
-        if draw then
-            if not d then
-                d=Drawing.new("Square") cursorParts[i]=d
-                d.Filled=true d.ZIndex=35 d.Color=rgb(255,255,255)
-                d.Size=i==1 and Vector2.new(13,1) or Vector2.new(1,13)
-            end
-            d.Position=Vector2.new(mouse.X-(i==1 and 6 or 0),mouse.Y-(i==2 and 6 or 0))
-        end
-        if d then d.Visible=draw end
-    end
-end
 local function profile()
+    if anonymousMode[3] then
+        txt(94,557,"None",231,10,16,true)
+        txt(94,579,"Roblox",163,10,14)
+        return
+    end
     local shown=false
-    if photo and avatarSwitch[3] then
+    if photo then
         local image
         shown=pcall(function()
             image=obj("Image",255,9)
             image.Position=point(34,553)
             image.Size=Vector2.new(round(46*scale),round(46*scale))
-            if not avatarSwitch.loaded then
+            if not anonymousMode.photoLoaded then
                 image.Data=photo
                 pcall(function() image.Rounding=round(23*scale) end)
-                avatarSwitch.loaded=true
+                anonymousMode.photoLoaded=true
             end
         end)
         if not shown then
@@ -7342,7 +7405,7 @@ do
             {card("Automatic actions",{"Auto skill check","Auto drop pallet on killer","Auto crouch (against Abysswalker)"}),
              card("Fast vault",{"Always fast vault","Approach angle","Scan for always fast vault"},"Scan as a survivor during a round.")},
             {card("React parry",{"React parry","Visualize react parry","Parry bind","Range (studs)","Killer prediction (s)","Humanize (max ms)"}),
-             card("Moonwalk",{"Moonwalk","Moonwalk mode","Moonwalk bind"})}},
+             card("Moonwalk",{"Moonwalk","Moonwalk bind"})}},
         {title="Killer",icon=1,
             {card("Veil",{"Veil aimbot","Aimbot key (hold)","Aimbot FOV (degrees)","Spear trajectory"},"Hold the aim key to track a target.")},
             {card("Chase",{"Chase marker","Hide flashlight blind"},"Marker follows one survivor.")}},
@@ -7361,9 +7424,9 @@ do
             {card("Character",{"Catboy","Fire hands","China hat","Trails"}),
              card("Effect settings",{"Effect duration","Effect transparency"})}},
         {title="Settings",icon=5,
-            {card("Interface",{"Transparency","Smoke effect","Show avatar","Startup logo"}),
+            {card("Interface",{"Transparency","Smoke effect","Anonymous mode","Startup logo"}),
              card("Camera",{"FOV changer","Camera FOV"})},
-            {card("Shortcuts",{"Show / hide","Keyboard cursor","Unload"}),
+            {card("Shortcuts",{"Show / hide","Unload"}),
              card("Reset",{"Reset settings"})}}
     }
     cfg.index={}
@@ -7406,11 +7469,7 @@ do
     needs("Survivor ESP",{"Survivor style"})
     needs("React parry",{"Parry bind","Visualize react parry","Range (studs)","Killer prediction (s)","Humanize (max ms)"})
     needs("Always fast vault",{"Approach angle","Scan for always fast vault"})
-    needs("Moonwalk",{"Moonwalk mode"})
-    rules["Moonwalk bind"]=function()
-        if not rows.Moonwalk[3] then return "Moonwalk" end
-        if rows["Moonwalk mode"][3]~="Legit" then return "Moonwalk mode" end
-    end
+    needs("Moonwalk",{"Moonwalk bind"})
     needs("Veil aimbot",{"Aimbot key (hold)","Aimbot FOV (degrees)"})
     needs("Show items",{"Dagger only","Pistol only"})
     needs("Generator ESP",{"Kicked generator color","Generator","Completed generator"})
@@ -7520,7 +7579,7 @@ function cfg.search()
         txt(311,y+5,item.row[2],235,10,16,true)
         local path=cfg.views[target.page].title.."  /  "..target.group.title
         if key then
-            local note=({["Moonwalk mode"]="Select Legit",["ESP style"]="Select New",["Parry particles"]="Enable particles"})[key]
+            local note=({["ESP style"]="Select New",["Parry particles"]="Enable particles"})[key]
             path=path.."  /  "..(note or "Enable "..(short[key] or key))
         end
         txt(311,y+26,path,162,10,13)
@@ -7544,7 +7603,7 @@ local function draw()
     if waves[3] then sprite("mist",1,1,854,642,2) end
     box(274,1,1,642,34,4) box(0,40,274,1,32,4)
     box(0,112,274,1,32,4) box(275,72,579,1,32,4)
-    drawBadges()
+    drawBadges(anonymousMode[3])
     txt(204,11,"R O P E",225,10,16,true)
     panel(21,58,231,36,19,4)
     local lens=focus and 245 or 185
@@ -7562,25 +7621,12 @@ local function draw()
     end
     local message
     if waiting then
-        local core=waiting==hotkeys[1] or waiting==hotkeys[2] or waiting==hotkeys[3]
+        local core=waiting==hotkeys[1] or waiting==hotkeys[2]
         message=cfg.keyError or (core and "Press a key   /   Backspace resets   /   Esc cancels" or "Press a key   /   Backspace clears   /   Esc cancels")
     elseif cfg.retry then message="Settings not saved. Retrying automatically." end
     txt(298,message and 12 or 23,query~="" and "Search" or view.title,241,10,21,true)
     if message then txt(299,40,message,217,10,14) end
 
-    if not sprite("move",812,24,24,24,9) then
-        local cx,cy=round(824*scale),round(36*scale)
-        for k=-1,1,2 do
-            for i=0,3 do
-                for m=-1,1,2 do
-                    physical(cx+i*m,cy+k*(8-i),1,1,199,9)
-                    physical(cx+k*(8-i),cy+i*m,1,1,199,9)
-                end
-            end
-        end
-        physical(cx-8,cy,17,1,199,9)
-        physical(cx,cy-8,1,17,199,9)
-    end
     local y=121
     for i,v in ipairs(cfg.views) do
         local k=i
@@ -7657,7 +7703,7 @@ end
 local held={}
 local function pressed(k)
     local now=iskeypressed(k)
-    local fresh=now and not held[k]
+    local fresh=now and not held[k] and not (k==2 and tick()<(district.ParryMouseUntil or 0))
     held[k]=now
     return fresh
 end
@@ -7726,16 +7772,14 @@ end
 
 local function run()
     local retry,requested,frames=0,false,0
-    local keyboard=false
     local haveMouse=false
     local still=0
-    local cursorX,cursorY=X+round(400*scale),Y+round(35*scale)
     if visible and district.rows["Startup logo"][3] then
         local ok=pcall(cfg.startLogo)
         if not ok then cfg.closeIntro() end
     end
     render()
-    print("[ROPE Menu] Ready | "..hotkeys[1][3].." show/hide | "..hotkeys[3][3].." unload")
+    print("[ROPE Menu] Ready | "..hotkeys[1][3].." show/hide | "..hotkeys[2][3].." unload")
     local drag,down=nil,false
     local lastX,lastY,hadFocus
     local function stepFrame()
@@ -7760,11 +7804,11 @@ local function run()
                 held[k]=iskeypressed(k)
             end
             district.parryDown=iskeypressed(keyCode(district.rows["Parry bind"][3]))
-            down=leftPressed() or (keyboard and iskeypressed(13))
+            down=leftPressed()
         end
         hadFocus=active
         local allow=active and not waiting and not focus and not district.blockKey
-        if allow and pressed(keyCode(hotkeys[3][3])) then return false end
+        if allow and pressed(keyCode(hotkeys[2][3])) then return false end
         district:pollParryBind(active and allow and not popup)
         if district.running and not district.running() then return false end
 
@@ -7803,7 +7847,6 @@ local function run()
                     scale=min(.80,(view.X-12)/856,(view.Y-12)/644)
                     badges={}
                     positionWindow()
-                    cursorX,cursorY=X+round(400*scale),Y+round(35*scale)
                     popup=nil
                     dirty=true
                 end
@@ -7817,44 +7860,33 @@ local function run()
             end
             retry=retry-1
         end
-        if frames>=2 and identified and avatarSwitch[3] and not requested then
+        if frames>=2 and identified and not anonymousMode[3] and not requested then
             requested=true
-            if task.spawn then pcall(function() task.spawn(fetchAvatar) end) end
+            if task.spawn then pcall(function()
+                task.spawn(function()
+                    fetchAvatar()
+                    if anonymousMode[3] and not photo then requested=false end
+                end)
+            end) end
         end
         local click=false
         if visible and active and not cfg.intro then
-            if allow and pressed(keyCode(hotkeys[2][3])) then
-                keyboard=not keyboard
-                drag=nil waiting=nil focus=false dirty=true
-                cursorX,cursorY=X+round(400*scale),Y+round(35*scale)
+            if still>=30 then
+                pointer=nil
+                still=0
             end
-            if not keyboard then
-                if still>=30 then
-                    pointer=nil
-                    still=0
-                end
-                if haveMouse or frames%10==1 or pointer then
-                    haveMouse=refreshPointer()
-                end
-                if haveMouse then
-                    if mouse.X==px and mouse.Y==py then still=still+1 else still=0 end
-                    mouse.X,mouse.Y=px,py
-                    local inside=mouse.X>=X and mouse.Y>=Y and mouse.X<X+856*scale and mouse.Y<Y+644*scale
-                    click=(inside or drag~=nil or down) and leftPressed()
-                else
-                    mouse.X,mouse.Y=-1,-1
-                end
+            if haveMouse or frames%10==1 or pointer then
+                haveMouse=refreshPointer()
+            end
+            if haveMouse then
+                if mouse.X==px and mouse.Y==py then still=still+1 else still=0 end
+                mouse.X,mouse.Y=px,py
+                local inside=mouse.X>=X and mouse.Y>=Y and mouse.X<X+856*scale and mouse.Y<Y+644*scale
+                click=(inside or drag~=nil or down) and leftPressed()
             else
-                local step=iskeypressed(16) and 2 or 7
-                local dx=(iskeypressed(39) and 1 or 0)-(iskeypressed(37) and 1 or 0)
-                local dy=(iskeypressed(40) and 1 or 0)-(iskeypressed(38) and 1 or 0)
-                cursorX=limit(cursorX+dx*step,view.X-1)
-                cursorY=limit(cursorY+dy*step,view.Y-1)
-                mouse.X,mouse.Y=cursorX,cursorY
-                click=iskeypressed(13) and not focus and not waiting
+                mouse.X,mouse.Y=-1,-1
             end
         end
-        showCursor(visible and active and keyboard)
         if not click then
             if moving then moving=false dirty=true end
             drag=nil
@@ -7935,7 +7967,7 @@ if boot then
             local info=tostring(keep)
             if info~=lastError then print("[ROPE Menu] Input error: "..info) lastError=info end
             moving=false
-            if not waiting and iskeypressed(keyCode(hotkeys[3][3])) then break end
+            if not waiting and iskeypressed(keyCode(hotkeys[2][3])) then break end
         elseif not keep then break end
         task.wait(moving and .001 or .008)
     end
@@ -7950,4 +7982,3 @@ if writefile and (cfg.pending or cfg.retry) then cfg.pending=true saveConfig() e
 for _,list in pairs(sprites) do for _,d in ipairs(list) do d:Remove() end end
 for _,list in pairs(all) do for _,d in ipairs(list) do d:Remove() end end
 for _,d in ipairs(grid) do d:Remove() end
-for _,d in ipairs(cursorParts) do d:Remove() end
