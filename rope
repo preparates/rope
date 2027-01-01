@@ -56,7 +56,7 @@ options.palletPollInterval = .125
 options.loopInterval = 1 / 60
 options.bDebugStats = false
 local vault = {Enabled = false, Distance = 0, Angle = 180, Speed = 0}
-local moonwalk = {Enabled = false, DefaultKey = 0x05}
+local moonwalk = {Enabled = false, DefaultKey = 0x05, HoldMs = 30, GapMs = 5}
 options.bGiftESP = true
 options.giftColor = Color3.fromRGB(0, 255, 0)
 
@@ -363,7 +363,7 @@ local parry = {LastParry = -math.huge, NextRefresh = 0, AnimationIds = {}, Crouc
     ["100014992013740"] = {Name = "Abysswalker lunge", Duration = 1.1, Range = 30},
 }, RenderHistory = {}, KillerRenderHistory = {}}
 parry.Ring={Lines={}}
-local world ={NextRefresh = 0, NextKillerType = 0, KillerType = "", VeilAim = {Enabled = false, Fov = 30, XSize = 7, XColor = Color3.fromRGB(255, 60, 60)}}
+local world ={NextRefresh = 0, NextKillerType = 0, KillerType = "", VeilAim = {Enabled = false, Fov = 30}}
 
 local function ReadStdString(address)
     local size = memory_read("uintptr_t", address + 0x10)
@@ -480,7 +480,7 @@ local function ReadPallet(pallet)
     local brokenPart = broken and broken:FindFirstChild("Pallet_Broken")
     local pose = part and brokenPart and PartPose(part, options.palletSize)
     if not pose then return nil end
-    return {Model = pallet, Part = part, BrokenPart = brokenPart, IntactPose = pose, Pose = pose, Hitbox = PartPose(pallet:FindFirstChild("hitbox")), Dropped = false, Pending = 0, NextPoll = 0}
+    return {Part = part, BrokenPart = brokenPart, IntactPose = pose, Pose = pose, Hitbox = PartPose(pallet:FindFirstChild("hitbox")), Dropped = false, Pending = 0, NextPoll = 0}
 end
 
 local trackers = {
@@ -837,10 +837,10 @@ end
 
 do
     -- CFrame and the displayed view can refer to adjacent frames. Probe
-    -- the render projection once per frame, never once per object/vertex.
+    -- the render projection per frame, never per object or vertex.
     local function probe(point)
         local s,visible=WorldToScreen(point)
-        if not visible or not s then return end
+        if not s or visible==false then return end
         return (s.X-frame.HalfWidth)/frame.Focal,(frame.HalfHeight-s.Y)/frame.Focal
     end
     local function axis(center,offset,cx,cy,horizontal)
@@ -861,44 +861,57 @@ do
         local span=math.min(12,10*math.min(frame.HalfWidth,frame.HalfHeight)/f)
         if span<1 then return end
         local center=p+l*16
-        local check=p+l*8+r*(span*.2)+u*(span*.15)
-        local tx,ty=probe(check)
+        local half=p+l*8
+        local offset=r*(span*.4)
+        local tx,ty=probe(half+offset)
         local cx,cy=probe(center)
-        if not (cx and tx) then return end
-        -- Fast path when the two views already coincide.
-        if math.max(math.abs(cx),math.abs(cy),math.abs(tx-span*.025),math.abs(ty-span*.01875))*f<.03 then return end
+        if not cx and not tx then return end
+        if not (cx and tx) then return false end
+        if math.max(math.abs(cx),math.abs(cy),math.abs(tx-span*.05),math.abs(ty))*f<.03 then return true end
         local a=axis(center,r*span,cx,cy,true)
         local b=axis(center,u*span,cx,cy,false)
-        if not (a and b) then return end
-        local sa,sb=a.Magnitude,b.Magnitude
-        if not (sa>0 and sb>0 and math.abs(sa-sb)*f<.12) then return end
-        a,b=a/sa,b/sb
-        if not (a.X>.90 and b.Y>.90 and math.abs(a:Dot(b))*f<.15) then return end
-        b=(b-a*a:Dot(b)).Unit
-        local c=Vector3.new(a.Y*b.Z-a.Z*b.Y,a.Z*b.X-a.X*b.Z,a.X*b.Y-a.Y*b.X)
+        if not (a and b) then return false end
+
+        -- A second plane separates a changing focal length from forward motion.
+        -- Its opposite samples give the depth ratio relative to the first plane.
+        local ex,ey=probe(half-offset)
+        if not ex or math.abs(tx-ex)<.01 then return false end
+        local ratio=.4*(2*a.X-(tx+ex)*a.Z)/(tx-ex)
+        if not (ratio>.22 and ratio<.78) then return false end
+        local plusZ,minusZ=ratio+.4*a.Z,ratio-.4*a.Z
+        local mx=(tx*plusZ+ex*minusZ)*.5
+        local my=(ty*plusZ+ey*minusZ)*.5
+        if not (math.abs(ty*plusZ-ey*minusZ-.8*a.Y)*f<.16) then return false end
+        local k=span/8
+        local c=Vector3.new((cx-mx)*k,(cy-my)*k,(1-ratio)*k)
         local right=r*a.X+u*b.X+l*c.X
         local up=r*a.Y+u*b.Y+l*c.Y
         local look=r*a.Z+u*b.Z+l*c.Z
-        local origin=center-(right*cx+up*cy+look)*(2*span/(sa+sb))
-        -- Reject mixed frames, quantized results and incompatible lenses.
-        -- The independent off-axis point is at half the calibration depth.
+        local sx,sy,sz=right.Magnitude,up.Magnitude,look.Magnitude
+        if not (sz>0 and sx>0 and sy>0 and math.abs(sx-sy)*f<.18) then return false end
+        local zoom=(sx+sy)/(2*sz)
+        if not (zoom>.7 and zoom<1.4) then return false end
+        right,up,look=right/sx,up/sy,look/sz
+        if not (math.max(math.abs(right:Dot(up)),math.abs(right:Dot(look)),math.abs(up:Dot(look)))*f<.24
+            and right:Dot(r)>.9 and up:Dot(u)>.9 and look:Dot(l)>.9) then return false end
+        -- Keep a rigid basis even when projection samples have float noise.
+        up=(up-right*right:Dot(up)).Unit
+        look=(look-right*right:Dot(look)-up*up:Dot(look)).Unit
+        local origin=center-(right*(cx/zoom)+up*(cy/zoom)+look)*(span/sz)
+        if not ((origin-p).Magnitude<5) then return false end
+        local check=p+l*4-r*(span*.09)-u*(span*.12)
+        local nx,ny=probe(check)
+        if not nx then return false end
         local d=check-origin
         local z=d:Dot(look)
-        if not (z>1 and (origin-p).Magnitude<5
-            and math.abs(d:Dot(right)/z-tx)*f<.15 and math.abs(d:Dot(up)/z-ty)*f<.15) then return end
-        -- A small lens change can resemble forward travel on one plane.
-        -- Verify the opposite side at close range before accepting the fit.
-        local near=p+l*2.5-r*(span*.065)-u*(span*.05)
-        local nx,ny=probe(near)
-        if not nx then return end
-        d=near-origin
-        z=d:Dot(look)
-        if not (z>.2 and math.abs(d:Dot(right)/z-nx)*f<.18
-            and math.abs(d:Dot(up)/z-ny)*f<.18) then return end
+        if not (z>.2 and math.abs(d:Dot(right)*zoom/z-nx)*f<.28
+            and math.abs(d:Dot(up)*zoom/z-ny)*f<.28) then return false end
+        frame.Focal=f*zoom
         frame.PX,frame.PY,frame.PZ=origin.X,origin.Y,origin.Z
         frame.RX,frame.RY,frame.RZ=right.X,right.Y,right.Z
         frame.UX,frame.UY,frame.UZ=up.X,up.Y,up.Z
         frame.LX,frame.LY,frame.LZ=look.X,look.Y,look.Z
+        return true
     end
 end
 
@@ -933,7 +946,7 @@ local function UpdateCamera(now)
     if not size then return end
     local w,h=size.X*.5,size.Y*.5
     if not (w and h and w>=1 and h>=1 and w<1e5 and h<1e5) then return end
-    local focal=frame.Focal
+    local focal=frame.BaseFocal
     if frame.Fov~=fov or h~=frame.HalfHeight then focal=h/math.tan(math.rad(fov)*.5) end
     if not (focal and focal>0 and focal<1e5) then return end
     -- Publish the entire projection together, never a mix of two frames.
@@ -942,7 +955,12 @@ local function UpdateCamera(now)
     frame.RX,frame.RY,frame.RZ=rx,ry,rz
     frame.UX,frame.UY,frame.UZ=x,y,z
     frame.HalfWidth,frame.HalfHeight,frame.Fov,frame.Focal=w,h,fov,focal
-    if world.MapAddress and WorldToScreen then pcall(frame.AlignView,p) end
+    frame.BaseFocal=focal
+    if world.MapAddress and WorldToScreen then
+        local ok,aligned=pcall(frame.AlignView,p)
+        -- Retry a torn read once. No values are committed by a rejected fit.
+        if ok and aligned==false then pcall(frame.AlignView,p) end
+    end
     frame.Missed=false
     frame.ViewMap,frame.ViewTime,frame.Ready=world.MapAddress,now,true
 end
@@ -1479,19 +1497,12 @@ function parry.SamplePing(now)
     t.Lead=t.RTT>0 and math.clamp(t.RTT*.5,.015,.145) or .055
 end
 
--- Third-person pallet kicks from the killer profiles. These are vetoes only.
-parry.PalletKicks={
-    ["111387253672755"]=true, ["114434795600925"]=true,
-    ["128740017848860"]=true, ["111092602501258"]=true,
-    ["74430193355235"]=true,  ["72040251463655"]=true,
-}
-
 local function ScanCrouchTracks(now)
     local killer = parry.Killer
     local head = memory_read("uintptr_t", killer.Animator + activeAnimationsOffset)
     local count = memory_read("uintptr_t", killer.Animator + activeAnimationsOffset + 8)
     if not Valid(head) or not count or count < 0 or count > 256 then return false end
-    local previous, current, kick = killer.Tracks, {}, false
+    local previous, current = killer.Tracks, {}
     local node = memory_read("uintptr_t", head)
     for _ = 1, count do
         if not Valid(node) or node == head then break end
@@ -1508,12 +1519,11 @@ local function ScanCrouchTracks(now)
                 local crouch = options.bAutoCrouch and id and parry.CrouchAnimations[id]
                 if crouch then parry.Crouch = {Config = crouch, Ends = now + crouch.Duration, Track=track} end
             end
-            if parry.PalletKicks[current[track]] then kick=true end
         end
         node = memory_read("uintptr_t", node)
     end
     killer.Tracks = current
-    return next(current)~=nil,kick
+    return next(current)~=nil
 end
 
 local function AttackRadius(config)
@@ -1574,45 +1584,6 @@ do
         return v==true or v==1 or v=="1" or v=="true" or v=="True"
     end
 
-    local function breaking(model)
-        if active(model,"isBreakingPallet") then return true end
-        local ok,interaction=pcall(function() return model:FindFirstChild("CheckInterractable") end)
-        if not ok or not interaction then return false end
-        return active(interaction,"isBreakingPallet")
-            or (attr(interaction,"InteractionKind")=="pallet" and active(interaction,"action"))
-    end
-
-    -- The killer's local interaction flag may be absent on a survivor.
-    -- Only use the dropped pallet in front of the killer, with evidence of
-    -- an actual break. A standing or nearby dropped pallet alone is harmless.
-    local function palletSignal(k,state,now)
-        local position=parry.KillerPosition
-        for _,entry in trackers.Pallets.Entries do
-            local box=entry.Hitbox or entry.IntactPose
-            if entry.Hidden or not box then continue end
-            local p=box.Position
-            local x,z=p.X-position.X,p.Z-position.Z
-            local d2=x*x+z*z
-            if d2>6.5^2 or math.abs(p.Y-position.Y)>5 then continue end
-            if attr(entry.Model,"PalletState")~="Dropped" then continue end
-            -- Compare counts, never treat an old shake as a fresh kick.
-            local count=tonumber(attr(entry.Model,"ShakeCount")) or 0
-            local board=state.Boards[entry]
-            if not board then
-                board={Count=count}
-                state.Boards[entry]=board
-            end
-            if count>board.Count then board.ShakeAt=now end
-            if count<board.Count then board.ShakeAt=nil end
-            board.Count=count
-            local cf=k.Root.CFrame
-            if not cf or x*cf.LookVector.X+z*cf.LookVector.Z<.65*math.sqrt(d2) then continue end
-            if board.ShakeAt and now-board.ShakeAt<2.2 then return true end
-            if k.Root.Anchored==true and not active(k.Model,"IsStunned") then return true end
-        end
-        return false
-    end
-
     function parry.ActionBlocked(now,state,poll,dispatch)
         local k=parry.Killer
         if poll or dispatch then
@@ -1627,15 +1598,6 @@ do
                 return "wiggle"
             end
             state.CarriedAt=nil
-        end
-        if (poll or dispatch) and breaking(k.Model) then state.BreakUntil=now+.18 end
-        if now<(state.BreakUntil or 0) then return "pallet break" end
-        if (poll or dispatch) and parry.HasDagger then
-            local ok,signal=pcall(palletSignal,k,state,now)
-            if ok and signal then
-                state.BreakUntil=now+.18
-                return "pallet break"
-            end
         end
         if dispatch and active(k.Model,"spearmode") then return "other action" end
     end
@@ -2079,22 +2041,15 @@ function parry.Detect(now)
     local k=parry.Killer
     local state=parry.ActionGuard
     if not state or state.Owner~=parry.Owner or state.ID~=k.ID or state.Round~=world.Round then
-        state={Owner=parry.Owner,ID=k.ID,Round=world.Round,NextPoll=0,Boards={}}
+        state={Owner=parry.Owner,ID=k.ID,Round=world.Round,NextPoll=0}
         parry.ActionGuard=state
     end
     local poll=options.bAutoParry and now>=state.NextPoll
     if poll then state.NextPoll=now+.06 end
-    local checkKick=poll and parry.HasDagger
-        and math.abs(parry.KillerPosition.X-parry.LocalPosition.X)<=parryTuning.Range+12
-        and math.abs(parry.KillerPosition.Z-parry.LocalPosition.Z)<=parryTuning.Range+12
-    -- Reuse the existing animation pass. A parry-only poll must never arm Ctrl.
-    if (options.bAutoCrouch or checkKick) and k.Animator and parry.HasTracks() then
-        if not options.bAutoCrouch then k.Tracks=state.KickTracks end
-        local ok,seen,kick=pcall(ScanCrouchTracks,now)
-        state.KickTracks=not options.bAutoCrouch and ok and k.Tracks or nil
-        if ok and kick then state.BreakUntil=now+.18 end
-        if not ok or not options.bAutoCrouch then k.Tracks=nil end
-        parry.DuckTracks=options.bAutoCrouch and ok and seen or false
+    if options.bAutoCrouch and k.Animator and parry.HasTracks() then
+        local ok,seen=pcall(ScanCrouchTracks,now)
+        if not ok then k.Tracks=nil end
+        parry.DuckTracks=ok and seen or false
     else
         k.Tracks=nil
         parry.DuckTracks=false
@@ -2492,11 +2447,27 @@ local function setupDagger()
         return offX * offX + offZ * offZ <= hitRadius * hitRadius
     end
 
-    local function SegmentHits(a, b, target, t)
+    local function SegmentHits(a, b, target, t, dt)
         local head, feet, bottom, top = BodyShape(target, t)
         if not head then return false end
-        for i = 0, hitSamples do
-            if PointInBody(a + (b - a) * (i / hitSamples), head, feet, bottom, top) then return i / hitSamples end
+        -- Test in the target's moving frame over this step.
+        local velocity = target.Motion.Velocity
+        if velocity then
+            local halfShift = Vector3.new(velocity.X, 0, velocity.Z) * (dt * .5)
+            a, b = a + halfShift, b - halfShift
+        end
+        local delta = b - a
+        if PointInBody(a, head, feet, bottom, top) then return 0 end
+        for i = 1, hitSamples do
+            local hi = i / hitSamples
+            if PointInBody(a + delta * hi, head, feet, bottom, top) then
+                local lo = (i - 1) / hitSamples
+                for _ = 1, 6 do
+                    local mid = (lo + hi) * .5
+                    if PointInBody(a + delta * mid, head, feet, bottom, top) then hi = mid else lo = mid end
+                end
+                return hi
+            end
         end
         return false
     end
@@ -2522,16 +2493,16 @@ local function setupDagger()
             local earliest
             for _,target in targets do
                 if target.Team=="Survivors" and target.Position then
-                    local fraction=SegmentHits(a,b,target,endTime*(i-.5)/steps)
+                    local fraction=SegmentHits(a,b,target,endTime*(i-.5)/steps,endTime/steps)
                     if fraction and (not earliest or fraction<earliest) then earliest=fraction end
                 end
             end
             if earliest then
                 arcPoints[i]=a+(b-a)*earliest
-                return i,true
+                return i,true,endTime*(i-1+earliest)/steps
             end
         end
-        return steps,false
+        return steps,false,endTime
     end
 
     world.VeilAim.ArcHeight = function(speed, distance, angle)
@@ -2583,9 +2554,87 @@ local function setupDagger()
         return Vector3.new(unit.X * math.cos(angle), math.sin(angle), unit.Z * math.cos(angle)),point
     end
 
-    world.VeilAim.Steer = function(camera, position, look, want)
-        if look:Dot(want) > .999999 or not guard.SameServer() then return end
-        camera.lookAt(position, position + want)
+    -- The solver publishes directions at its own cadence. Move the camera
+    -- once per rendered frame, keeping angular velocity across samples.
+    function world.VeilAim.Release()
+        local aim=world.VeilAim
+        aim.Turn,aim.Locked,aim.MarkPoint=nil,nil,nil
+    end
+
+    function world.VeilAim.SetGoal(id,point,want,now)
+        local aim=world.VeilAim
+        if not id or not want then aim.Release() return end
+        local turn=aim.Turn
+        if not turn or id~=aim.Locked or now-turn.Sample>.12 then
+            turn={}
+            aim.Turn,aim.LockTime=turn,now
+        end
+        aim.Locked,aim.MarkPoint=id,point
+        -- Estimate only sustained angular drift, ignoring isolated jumps.
+        if turn.Sample and now>turn.Sample then
+            local dt=now-turn.Sample
+            local delta=want-turn.Goal
+            local speed=delta.Magnitude/dt
+            if dt>.075 or speed>2.5 then
+                turn.RawDrift,turn.Drift=nil,nil
+            else
+                local keep=math.exp(-dt/0.045)
+                turn.RawDrift=(turn.RawDrift or want*0)*keep+delta*((1-keep)/dt)
+                turn.Drift=(turn.Drift or want*0)*keep+turn.RawDrift*(1-keep)
+            end
+        end
+        turn.Goal,turn.Sample=want,now
+    end
+
+    function world.VeilAim.Steer(now)
+        local aim=world.VeilAim
+        local turn=aim.Turn
+        if not turn then return end
+        if not aim.Enabled or aim.Round~=world.Round or world.LocalTeam~="Killer"
+            or now-turn.Sample>.12 or not world.InRound() or not isrbxactive()
+            or not aim.KeyHeld() or not guard.SameServer() then
+            aim.Release()
+            return
+        end
+        local camera=workspace.CurrentCamera
+        local cf=camera and camera.CFrame
+        if not cf then aim.Release() return end
+        local id=camera.Address or true
+        local dt=now-(turn.Last or now)
+        if id~=turn.Camera or dt>.10 then
+            turn.Camera,turn.Velocity=id,nil
+            dt=1/120
+        end
+        if dt<=0 then return end
+        turn.Last=now
+        dt=math.min(dt,1/30)
+        local look,want=cf.LookVector.Unit,turn.Goal
+        if turn.Drift then
+            -- Compensate a steady pan by at most one degree. Fade on stale samples.
+            local lead=math.min(.05,.018/math.max(.001,turn.Drift.Magnitude))
+            want=(want+turn.Drift*(lead*math.clamp(1.5-(now-turn.Sample)*20,0,1))).Unit
+        end
+        local dot=math.clamp(look:Dot(want),-1,1)
+        local tangent=want-look*dot
+        local length=tangent.Magnitude
+        local angle=math.atan2(length,dot)
+        local rate=22
+        local limit=math.rad(210)
+        local axis=length>1e-6 and tangent.Unit or cf.RightVector
+        local offset=axis*math.min(angle,2*limit/rate)
+        local velocity=turn.Velocity or look*0
+        velocity=velocity-look*velocity:Dot(look)
+        -- Exact critically damped step in the camera's tangent plane.
+        local u=rate*dt
+        local decay=math.exp(-u)
+        local delta=offset*(1-(1+u)*decay)+velocity*(dt*decay)
+        local nextV=(velocity*(1-u)+offset*(rate*u))*decay
+        turn.Velocity=nextV.Magnitude>limit and nextV.Unit*limit or nextV
+        local size=delta.Magnitude
+        if size<1e-6 then return end
+        local step=math.min(size,limit*dt)
+        local dir=look*math.cos(step)+delta.Unit*math.sin(step)
+        camera.lookAt(cf.Position,cf.Position+dir)
     end
 
     -- Reuse a dedicated layer so the arc cannot change ESP line styles.
@@ -2595,7 +2644,8 @@ local function setupDagger()
         for i=path.Used+1,(path.Last or 0) do path.Lines[i].Visible=false end
         path.Last,path.Used=path.Used,0
         if path.Label and not path.Labeled then path.Label.Visible=false end
-        path.Labeled=false
+        if path.MaxLabel and not path.MaxLabeled then path.MaxLabel.Visible=false end
+        path.Labeled,path.MaxLabeled=false,false
     end
     local function stroke(x,y,u,v,col,width,alpha,z)
         if math.max(x,u)<0 or math.max(y,v)<0 or math.min(x,u)>frame.HalfWidth*2 or math.min(y,v)>frame.HalfHeight*2 then return end
@@ -2618,52 +2668,140 @@ local function setupDagger()
         return frame.HalfWidth+(x*frame.RX+y*frame.RY+z*frame.RZ)*k,
                frame.HalfHeight-(x*frame.UX+y*frame.UY+z*frame.UZ)*k
     end
-    local function marker(p,origin,hit,color)
+    path.Pearl=Color3.fromRGB(246,247,250)
+    path.Coral=Color3.fromRGB(255,112,97)
+    local function reticle(x,y,now,accent)
+        local s=math.clamp(frame.HalfHeight/500,.85,1.35)
+        local t=math.clamp((now-(world.VeilAim.LockTime or now))/.18,0,1)
+        local r=10+6*(1-t)^3
+        local function segment(ax,ay,bx,by,c,w)
+            local a,b,u,v=x+ax*s,y+ay*s,x+bx*s,y+by*s
+            stroke(a,b,u,v,path.Shadow,(w+2.2)*s,.86,8)
+            stroke(a,b,u,v,c,w*s,1,9)
+        end
+        for sx=-1,1,2 do
+            for sy=-1,1,2 do
+                segment(sx*(r-5),sy*r,sx*r,sy*r,path.Pearl,1.5)
+                segment(sx*r,sy*r,sx*r,sy*(r-5),path.Pearl,1.5)
+                segment(sx*4.5,0,0,sy*4.5,accent,1.25)
+            end
+        end
+        segment(-.8,0,.8,0,path.Pearl,2)
+    end
+
+    local function caption(key,text,x,y,color,size)
+        local d=path[key]
+        if not d then
+            d=Drawing.new("Text")
+            allDrawings[#allDrawings+1]=d
+            path[key]=d
+            d.Center,d.Outline,d.Size,d.ZIndex=true,true,size,7
+            if options.textFont then d.Font=options.textFont end
+        end
+        d.Text,d.Position,d.Color,d.Visible=text,Vector2.new(x,y),color,true
+    end
+
+    local function distanceXZ(p,origin)
+        return math.sqrt((p.X-origin.X)^2+(p.Z-origin.Z)^2)
+    end
+
+    local function marker(p,origin,hit,color,flight)
         local x,y=screen(p)
         if not x or frame.HalfWidth<80 or frame.HalfHeight<55 then return end
         local w,h=frame.HalfWidth*2,frame.HalfHeight*2
         local cx,cy=math.clamp(x,16,w-16),math.clamp(y,16,h-16)
         local edge=cx~=x or cy~=y
-        for pass=1,2 do
-            local dark=pass==1
-            local c=dark and path.Shadow or color
-            local width,z=dark and 4 or 1.8,pass+4
-            if edge then
-                local dx,dy=x-cx,y-cy
-                local len=math.sqrt(dx*dx+dy*dy)
-                dx,dy=dx/len,dy/len
-                for s=-1,1,2 do
-                    stroke(cx,cy,cx-9*dx+s*6*dy,cy-9*dy-s*6*dx,c,width,1,z)
+        local locked=not edge and world.VeilAim.Enabled and world.VeilAim.MarkPoint
+        if locked then
+            reticle(x,y,tick(),hit and path.Coral or path.Pearl)
+        else
+            for pass=1,2 do
+                local dark=pass==1
+                local c=dark and path.Shadow or color
+                local width,z=dark and 4 or 1.8,pass+4
+                if edge then
+                    local dx,dy=x-cx,y-cy
+                    local len=math.sqrt(dx*dx+dy*dy)
+                    dx,dy=dx/len,dy/len
+                    for s=-1,1,2 do
+                        stroke(cx,cy,cx-9*dx+s*6*dy,cy-9*dy-s*6*dx,c,width,1,z)
+                    end
+                else
+                    local ry=hit and 11 or 8
+                    for i=0,23 do
+                        local a,b=i*math.pi/12,(i+1)*math.pi/12
+                        stroke(x+11*math.cos(a),y+ry*math.sin(a),x+11*math.cos(b),y+ry*math.sin(b),c,width,1,z)
+                    end
+                    for s=-1,1,2 do
+                        stroke(x+s*9,y,x+s*15,y,c,width,1,z)
+                    end
+                    stroke(x-1.6,y,x+1.6,y,c,width+1.6,1,z)
+                    stroke(x-5,y-ry-9,x,y-ry-4,c,width,1,z)
+                    stroke(x+5,y-ry-9,x,y-ry-4,c,width,1,z)
                 end
-            else
-                local ry=hit and 10 or 6
-                for i=0,31 do
-                    local a,b=i*math.pi/16,(i+1)*math.pi/16
-                    stroke(x+11*math.cos(a),y+ry*math.sin(a),x+11*math.cos(b),y+ry*math.sin(b),c,width,.94,z)
-                end
-                stroke(x-1.6,y,x+1.6,y,c,width+1,1,z)
-                stroke(x-5,y-ry-9,x,y-ry-4,c,width,1,z)
-                stroke(x+5,y-ry-9,x,y-ry-4,c,width,1,z)
             end
         end
-        if not path.Label then
-            local d=Drawing.new("Text")
-            allDrawings[#allDrawings+1]=d
-            path.Label=d
-            d.Center,d.Outline,d.Size,d.ZIndex=true,true,13,7
-            if options.textFont then d.Font=options.textFont end
-        end
-        local d=path.Label
-        local dist=math.sqrt((p.X-origin.X)^2+(p.Z-origin.Z)^2)
-        d.Text=string.format("%s  ~%d studs",hit and "HIT" or "LAND",math.floor(dist+.5))
-        d.Position=Vector2.new(math.clamp(cx,65,w-65),cy<h-44 and cy+15 or cy-40)
-        d.Color,d.Visible=color,true
+        local dist=distanceXZ(p,origin)
+        local text=string.format("%s  ~%d studs  |  %.2fs",hit and "HIT" or "LAND",math.floor(dist+.5),flight)
+        local margin=math.min(94,w/2)
+        caption("Label",text,math.clamp(cx,margin,w-margin),cy<h-44 and cy+23 or cy-42,color,14)
         path.Labeled=true
     end
+
+    -- The dashed guide is a separate throw at full charge, never a continuation through a hit.
+    path.Ice=Color3.fromRGB(143,206,255)
+    local function fullChargeGuide(origin,velocity,startOffset,endY,current)
+        local speed=velocity.Magnitude
+        if not endY or speed<1 or speed>=charge.Max-.5 then return end
+        local cx,cy=screen(current)
+        local w,h=frame.HalfWidth*2,frame.HalfHeight*2
+        if not cx or w<160 or h<110 or cx<16 or cx>w-16 or cy>h-44 then return end
+        local steps,time=BuildArc(origin,velocity*(charge.Max/speed),endY)
+        if not steps then return end
+        local last,hit=firstContact(steps,time)
+        local p=arcPoints[last]
+        local dist=distanceXZ(p,origin)
+        if dist<distanceXZ(current,origin)+3 then return end
+        local x,y=screen(p)
+        if not x or x<56 or x>w-56 or y<38 or y>cy-34 then return end
+
+        -- Start the dash pattern at the endpoint so it stays still as the charge changes.
+        local px,py,travel=x,y,0
+        for i=last-1,0,-1 do
+            local u,v=screen(arcPoints[i]+startOffset*(1-i/last)^2)
+            if not u or travel>=320 then break end
+            local dx,dy=u-px,v-py
+            local len=math.sqrt(dx*dx+dy*dy)
+            if len>.001 then
+                local limit=math.min(travel+len,320)
+                local start=math.floor(travel/16)*16+7
+                while start<limit do
+                    local a,b=math.max(0,(start-travel)/len),(math.min(start+9,limit)-travel)/len
+                    if b>a then
+                        local x1,y1,x2,y2=px+dx*a,py+dy*a,px+dx*b,py+dy*b
+                        stroke(x1,y1,x2,y2,path.Shadow,3,.65,0)
+                        stroke(x1,y1,x2,y2,path.Ice,1.5,.85,1)
+                    end
+                    start+=16
+                end
+                travel=limit
+            end
+            px,py=u,v
+        end
+        for sx=-1,1,2 do
+            for sy=-1,1,2 do
+                stroke(x+sx*6,y,x,y+sy*6,path.Shadow,3.5,.9,4)
+                stroke(x+sx*6,y,x,y+sy*6,path.Ice,1.6,1,5)
+            end
+        end
+        caption("MaxLabel",string.format("%s  ~%d studs",hit and "MAX HIT" or "MAX",math.floor(dist+.5)),x,y-23,path.Ice,13)
+        path.MaxLabeled=true
+    end
+
     local function DrawArc(origin,velocity,startOffset,endY)
         local steps,time=BuildArc(origin,velocity,endY)
         if not steps then return end
-        local last,hit=firstContact(steps,time)
+        local last,hit,flight=firstContact(steps,time)
         local colors=hit and hitGradient or missGradient
         local px,py
         for i=0,last do
@@ -2671,12 +2809,14 @@ local function setupDagger()
             local x,y=screen(arcPoints[i]+startOffset*(1-f)^2)
             if x and px then
                 local col=colors[math.floor(f*gradientSteps)]
-                stroke(px,py,x,y,path.Shadow,4,.65,2)
-                stroke(px,py,x,y,col,1.8,.58+.42*f,3)
+                stroke(px,py,x,y,path.Shadow,4.6,.83,2)
+                stroke(px,py,x,y,col,2.2,.82+.18*f,3)
             end
             px,py=x,y
         end
-        marker(arcPoints[last],origin,hit,colors[gradientSteps])
+        local current=arcPoints[last]
+        marker(current,origin,hit,colors[gradientSteps],flight)
+        if not hit then fullChargeGuide(origin,velocity,startOffset,endY,current) end
     end
 
     local function EnemyArc(thrower)
@@ -2704,12 +2844,15 @@ local function setupDagger()
             if not farthest or distance > farthest then farthest = distance end
         end
         thrower.Origin = origin
-        thrower.Finish = origin + look.Unit * (if farthest then farthest + 10 else 100)
+        -- This is a direction guide only. The other player's charge and pitch are unknown.
+        local levelRange = charge.Max * charge.Max / daggerGravity
+        thrower.Finish = origin + look.Unit * math.max(levelRange, (farthest or 0) + 10)
     end
 
     local aim=world.VeilAim
     local function clearAim()
-        charge.HeldSince,aim.Locked,aim.MarkPoint=nil,nil,nil
+        aim.Release()
+        charge.HeldSince=nil
         aim.NextMode=0
     end
     local function localVeil(character,now)
@@ -2726,7 +2869,7 @@ local function setupDagger()
     end
     local function choose(camera,now)
         local cf=camera.CFrame
-        if not cf then return end
+        if not cf then aim.Release() return end
         local best,bestDot,point,want
         local fallback,fallbackDot
         local speed=charge.HeldSince and charge.At(now)
@@ -2751,8 +2894,7 @@ local function setupDagger()
             end
         end
         if not best and fallback then best,want,point=fallback[1],fallback[2],fallback[3] end
-        aim.Locked,aim.MarkPoint=best,point
-        if want then guard.Try("VeilCamera",aim.Steer,camera,cf.Position,cf.LookVector,want) end
+        aim.SetGoal(best,point,want,now)
     end
 
     UpdateDaggerAim = function(now, reset)
@@ -2789,9 +2931,8 @@ local function setupDagger()
                 local veil=localVeil(thrower.Character,now)
                 thrower.Aiming=veil and aim.Equipped and charging
                 if thrower.Aiming then charge.HeldSince=charge.HeldSince or now else charge.HeldSince=nil end
-                aim.MarkPoint=nil
                 if not aim.Enabled or not camera or not veil or not aim.KeyHeld() then
-                    aim.Locked=nil
+                    aim.Release()
                 else
                     choose(camera,now)
                 end
@@ -2820,11 +2961,7 @@ local function setupDagger()
             local point = thrower.IsLocal and world.VeilAim.Enabled and world.VeilAim.MarkPoint
             if point and not (options.bDaggerTrajectory and thrower.Aiming) then
                 local x, y = Project(point.X, point.Y, point.Z)
-                if x then
-                    local size = world.VeilAim.XSize
-                    DrawLine(x - size, y - size, x + size, y + size, world.VeilAim.XColor)
-                    DrawLine(x - size, y + size, x + size, y - size, world.VeilAim.XColor)
-                end
+                if x then reticle(x,y,now,path.Coral) end
             end
             if thrower.Aiming then
                 if thrower.IsLocal then
@@ -5060,6 +5197,387 @@ Zombie="\137\080\078\071\013\010\026\010\000\000\000\013\073\072\068\082\000\000
             if u< -80 or u>frame.HalfWidth*2+80 or v< -80 or v>frame.HalfHeight*2+80 then return end
             return u,v,math.clamp(k,4,125)
         end
+        -- Generator arcade. Each game only polls its own letter keys.
+        do
+            local games={
+                ["Neon Hop"]={hint="F   Jump"},
+                ["Lane Rush"]={hint="A   Left       D   Right"},
+                ["Stack"]={hint="F   Drop block"},
+            }
+            local mode,session,round,near,anchor,stillAt
+            local best,nextCheck={},0
+            local selection="Random"
+            local choices={}
+            for name in pairs(games) do choices[#choices+1]=name end
+            local function resetArcade()
+                mode,session,near,anchor,nextCheck=nil,nil,nil,nil,0
+            end
+            window:bind("Mini-games",function(enabled)
+                fx.ArcadeEnabled=enabled
+                resetArcade()
+            end)
+            window:bind("Mini-game",function(value)
+                selection=games[value] and value or "Random"
+                resetArcade()
+            end)
+
+            -- Prefer a local repair flag. Without it, require a stationary survivor
+            -- at the generator body and a recent increase in that generator's progress.
+            local function repairing(now)
+                local pos=world.LocalRoot.Position
+                if not pos then return end
+                if not anchor or (anchor-pos).Magnitude>.55 then
+                    anchor,stillAt=pos,now
+                end
+                local closest,dist=nil,math.huge
+                for _,g in trackers.Generators.Entries do
+                    local p=g.Pose
+                    if p and not g.Completed and (not g.Progress or g.Progress<100) then
+                        local d=pos-p.Position
+                        if math.abs(d.Y)<4.5 and d.Magnitude<9 then
+                            local x=math.max(0,math.abs(d:Dot(p.Right))-p.Size.X*.5)
+                            local z=math.max(0,math.abs(d:Dot(p.Look))-p.Size.Z*.5)
+                            local gap=x*x+z*z
+                            if gap<=10 and gap<dist then closest,dist=g,gap end
+                        end
+                    end
+                end
+                if not closest then return end
+                local character=Players.LocalPlayer.Character
+                local flag=ReadAttribute(character,"IsRepairing")
+                if flag==nil then flag=ReadAttribute(character,"Repairing") end
+                if flag==true or flag=="true" then return closest end
+                if flag==false or flag=="false" then return end
+                if now-stillAt>=.35 and closest.RisingUntil>now and closest.State=="Rising" then
+                    return closest
+                end
+            end
+
+            local function fresh(generator)
+                return {gen=generator,score=0,time=0,offset=0,flash=0,
+                    height=0,speed=0,gate=196,tall=17,
+                    lane=2,carLane=2,enemy=2,row=0,
+                    tower={{x=64,w=92}},block=4,dir=1}
+            end
+            local function point(s)
+                s.score+=1
+                best[mode]=math.max(best[mode] or 0,s.score)
+                s.flash=.24
+            end
+            local function ease(t)
+                t=math.clamp(t,0,1)
+                return t*t*(3-2*t)
+            end
+            -- Round the ends of the block's path without changing its period.
+            -- Use the same position for the visible block and the overlap test.
+            local function blockX(s)
+                local left,right=3,217-s.tower[#s.tower].w
+                local gap=math.min(s.block-left,right-s.block)
+                if gap>=10 then return s.block end
+                local inset=gap*(gap/10)*(2-gap/10)
+                return s.block-left<10 and left+inset or right-inset
+            end
+            local function drop(s)
+                local base=s.tower[#s.tower]
+                local x=blockX(s)
+                if math.abs(x-base.x)<3 then x=base.x end
+                local left=math.max(x,base.x)
+                local width=math.min(x+base.w,base.x+base.w)-left
+                if width<2 then s.over=true return end
+                table.insert(s.tower,{x=left,w=width})
+                if #s.tower>7 then
+                    s.leaving=table.remove(s.tower,1)
+                end
+                s.dir=-s.dir
+                s.block=s.dir==1 and 3 or 217-width
+                point(s)
+            end
+            local function step(s,dt)
+                s.time+=dt
+                s.flash=math.max(0,s.flash-dt)
+                if mode=="Neon Hop" then
+                    local move=dt*math.min(245,132+6*s.score)
+                    s.offset+=move
+                    s.height+=(s.speed-465*dt)*dt
+                    s.speed-=930*dt
+                    if s.height<=0 then s.height,s.speed=0,0 end
+                    s.gate-=move
+                    if s.gate<47 and s.gate+13>31 and s.height<s.tall then s.over=true end
+                    if not s.passed and s.gate+13<=31 then
+                        s.passed=true
+                        point(s)
+                    end
+                    if s.gate<14 then
+                        s.previousTall=s.tall
+                        s.gate,s.tall,s.passed=s.gate+206,math.random(13,25),false
+                    end
+                elseif mode=="Lane Rush" then
+                    local move=dt*math.min(135,67+3*s.score)
+                    s.offset+=move
+                    s.row+=move
+                    if s.row>=78 and not s.incoming then
+                        s.incoming=math.random(1,3)
+                        s.partner=s.score>=3 and ((s.incoming-1+math.random(1,2))%3+1) or nil
+                    end
+                    if s.row>53 and s.row<94 and (s.lane==s.enemy or s.lane==s.second) then
+                        s.over=true
+                    elseif s.row>=98 then
+                        point(s)
+                        s.row,s.enemy,s.second=s.row-98,s.incoming,s.partner
+                        s.incoming,s.partner=nil,nil
+                    end
+                else
+                    local limit=217-s.tower[#s.tower].w
+                    s.block+=s.dir*dt*math.min(218,95+5*s.score)
+                    if s.block<=3 or s.block>=limit then
+                        s.block=2*math.clamp(s.block,3,limit)-s.block
+                        s.dir=-s.dir
+                    end
+                end
+            end
+            local function update(s,now)
+                local lanes=mode=="Lane Rush"
+                local a=lanes and iskeypressed(0x41)
+                local f=not lanes and iskeypressed(0x46)
+                local d=lanes and iskeypressed(0x44)
+                local left,action,right=a and not s.a,f and not s.f,d and not s.d
+                local dt=s.last and math.clamp(now-s.last,0,.08) or 0
+                if s.last and (left or action or right) then
+                    if s.over then s=fresh(s.gen) end
+                    if not s.play then
+                        s.play=true
+                        dt=0
+                    elseif mode=="Neon Hop" and s.height==0 then
+                        s.speed=289-930/240 -- Match the original 120 Hz jump arc.
+                    elseif mode=="Stack" then
+                        drop(s)
+                    end
+                    if lanes then
+                        local lane=math.clamp(s.lane+(right and 1 or 0)-(left and 1 or 0),1,3)
+                        if lane~=s.lane then
+                            s.lane,s.fromLane,s.turn=lane,s.carLane,0
+                        end
+                    end
+                end
+                s.last,s.a,s.f,s.d=now,a,f,d
+                -- React to the key immediately, then glide to the selected lane.
+                if lanes and s.fromLane then
+                    s.turn=math.min(1,s.turn+dt/.10)
+                    s.carLane=s.fromLane+(s.lane-s.fromLane)*ease(s.turn)
+                    if s.turn>=1 then s.carLane,s.fromLane=s.lane,nil end
+                end
+                while s.play and not s.over and dt>0 do
+                    local slice=math.min(dt,1/120)
+                    step(s,slice)
+                    dt-=slice
+                end
+                return s
+            end
+
+            local pool={Square={},Circle={},Text={}}
+            local ox,oy
+            local function gray(v) return Color3.fromRGB(v,v,v) end
+            local white,pearl=gray(255),gray(231)
+            local border,base,field=gray(65),gray(9),gray(21)
+            local muted,dim,hazard=gray(173),gray(51),gray(145)
+            local shades={gray(86),gray(116),gray(148)}
+            local function item(kind,x,y,c,z)
+                local list=pool[kind]
+                local i=(list.n or 0)+1
+                list.n=i
+                local e=list[i]
+                if not e then
+                    e=Create(kind,{Transparency=1})
+                    if kind=="Text" then
+                        e.Object.Outline=false
+                        if Drawing.Fonts and Drawing.Fonts.SystemBold then e.Object.Font=Drawing.Fonts.SystemBold end
+                    else
+                        e.Object.Filled=true
+                        if kind=="Circle" then e.Object.NumSides=24 end
+                    end
+                    list[i]=e
+                end
+                Set(e,"Color",c)
+                Set(e,"ZIndex",z)
+                Place(e,"Position",ox+x,oy+y,kind=="Square")
+                Show(e,true)
+                return e
+            end
+            local function box(x,y,w,h,c,z)
+                if w>0 and h>0 then Place(item("Square",x,y,c,z),"Size",w,h,true) end
+            end
+            local function dot(x,y,r,c,z)
+                Set(item("Circle",x,y,c,z),"Radius",r)
+            end
+            local function text(x,y,value,c,size,center)
+                local e=item("Text",x,y,c,39)
+                Set(e,"Size",size)
+                Set(e,"Text",value)
+                Set(e,"Center",center==true)
+            end
+            local function panel(x,y,w,h,c,z)
+                box(x+5,y,w-10,h,c,z)
+                box(x,y+5,w,h-10,c,z)
+                for _,a in ipairs({x+5,x+w-5}) do
+                    dot(a,y+5,5,c,z)
+                    dot(a,y+h-5,5,c,z)
+                end
+            end
+            -- Clip moving sprites before drawing, keeping fractional positions.
+            local function scenery(x,y,w,h,c,z)
+                local left,top=math.max(0,x),math.max(0,y)
+                box(left,top,math.min(220,x+w)-left,math.min(98,y+h)-top,c,z)
+            end
+            local function gate(x,h)
+                scenery(x,89-h,13,h,hazard,36)
+                scenery(x,89-h,13,2,white,37)
+                scenery(x+5,92-h,3,5,base,37)
+                scenery(x+5,98-h,3,2,base,37)
+            end
+            local function neon(s,c)
+                dot(180,23,11,muted,33)
+                dot(176,20,10,field,34)
+                for i=0,11 do
+                    local x=(i*21-s.offset*.18+7)%252-18
+                    local h=9+(i*29)%27
+                    scenery(x,89-h,18,h,dim,34)
+                    scenery(x+4,94-h,3,3,muted,35)
+                end
+                box(0,89,220,2,c,36)
+                for i=0,9 do scenery((i*25-s.offset+4)%250-9,94,9,2,dim,35) end
+                if s.previousTall and s.gate>193 then gate(s.gate-206,s.previousTall) end
+                gate(s.gate,s.tall)
+                local y=89-s.height
+                local stride=s.height==0 and 1.5-1.5*math.cos(s.offset*math.pi/14) or 2
+                box(31,y-16,16,13,c,36)
+                box(32+stride,y-3,4,3,c,36)
+                box(42-stride,y-3,4,3,c,36)
+                box(38,y-13,9,5,base,37)
+                box(42,y-12,2,3,white,38)
+                box(20,y-8,11,3,c,36)
+                box(14,y-6,5,2,c,36)
+            end
+            local function race(s,c)
+                for _,x in ipairs({50,170}) do box(x,0,1,98,muted,34) end
+                for _,x in ipairs({90,130}) do
+                    for i=0,5 do
+                        scenery(x,(i*20+s.offset+10)%120-10,1,10,dim,34)
+                    end
+                end
+                local function car(lane,y,tint)
+                    local x=30+40*lane
+                    scenery(x-8,y+3,16,14,base,35)
+                    scenery(x-6,y,12,20,tint,36)
+                    local incoming=tint==hazard
+                    scenery(x-4,y+(incoming and 10 or 4),8,6,base,37)
+                    scenery(x-4,y+(incoming and 17 or 1),8,2,white,37)
+                end
+                if s.incoming then car(s.incoming,s.row-98,hazard) end
+                if s.partner then car(s.partner,s.row-98,hazard) end
+                car(s.enemy,s.row,hazard)
+                if s.second then car(s.second,s.row,hazard) end
+                car(s.carLane,74,c)
+            end
+            local function stack(s,c)
+                local count=#s.tower
+                local top=s.tower[count]
+                local shift=s.leaving and 11*ease((s.flash-.10)/.14) or 0
+                if shift>0 then
+                    local b=s.leaving
+                    scenery(b.x,99-shift,b.w,10,shades[(s.score-count)%3+1],35)
+                    scenery(b.x,99-shift,b.w,1,c,36)
+                end
+                for i,b in ipairs(s.tower) do
+                    local y=88-11*(i-1)-shift
+                    box(b.x,y,b.w,10,shades[(i+s.score-count)%3+1],35)
+                    box(b.x,y,b.w,1,c,36)
+                end
+                local y=88-11*count-shift
+                local x=blockX(s)
+                box(x,y,top.w,10,c,36)
+                box(x,y,top.w,2,white,37)
+                if s.flash>0 then box(top.x,y+11,top.w,2,white,37) end
+            end
+
+            local function draw(s)
+                -- Center the panel above the repair prompt, leaving room for its progress bar.
+                local height=frame.HalfHeight*2
+                local bottom=height-math.max(170,height*.16)-80
+                ox,oy=math.floor(frame.HalfWidth)-110,math.max(42,math.floor(bottom)-132)
+                local game=games[mode]
+                local c=pearl
+                panel(-12,-34,244,166,border,30)
+                panel(-11,-33,242,164,base,31)
+                box(0,0,220,98,field,32)
+                dot(5,-16,3,c,34)
+                text(15,-24,mode,white,14)
+                text(118,-24,string.format("%03d",s.score),s.flash>0 and white or c,14)
+                text(161,-23,"BEST "..(best[mode] or 0),muted,12)
+                for i=1,14 do
+                    box(3+i*37%211,5+i*53%78,2,2,dim,33)
+                end
+                if mode=="Neon Hop" then neon(s,c)
+                elseif mode=="Lane Rush" then race(s,c)
+                else stack(s,c) end
+                local hint=game.hint
+                if not s.play or s.over then
+                    local key=mode=="Lane Rush" and "A / D" or "F"
+                    hint=key..(s.over and "   Play again" or "   Start")
+                    if s.over then
+                        panel(56,35,108,28,base,38)
+                        text(110,49,"Game over",white,14,true)
+                    end
+                end
+                text(110,114,hint,s.over and muted or c,13,true)
+            end
+
+            local function render(now)
+                local live=world.InRound() and world.LocalTeam=="Survivors"
+                if round~=world.Round or not live then
+                    round=world.Round
+                    resetArcade()
+                end
+                if not live or not frame.Ready
+                    or frame.HalfWidth<145 or frame.HalfHeight<116 or vault.Scanning
+                    or window.Visible or window.Listening or not isrbxactive() then return end
+                if now>=nextCheck then
+                    nextCheck=now+.10
+                    local ok,g=pcall(repairing,now)
+                    near=ok and g or nil
+                    -- Brief gaps in progress samples should not reroll a running game.
+                    if ok and session and selection=="Random" then
+                        if g and not g.Completed then
+                            session.awaySince=nil
+                        else
+                            session.awaySince=session.awaySince or now
+                            if now-session.awaySince>=1 then session=nil end
+                        end
+                    end
+                end
+                if not near or near.Completed then return end
+                if not session or session.gen~=near then
+                    mode=selection=="Random" and choices[math.random(1,#choices)] or selection
+                    session=fresh(near)
+                end
+                session=update(session,now)
+                draw(session)
+                return true
+            end
+            function fx.Arcade(now)
+                if not fx.ArcadeEnabled and not fx.ArcadeShown then return end
+                for _,list in pairs(pool) do list.n=0 end
+                local shown=fx.ArcadeEnabled and render(now)
+                if not shown then
+                    if session then session.last=nil end
+                    near=nil
+                end
+                for _,list in pairs(pool) do
+                    for i=list.n+1,(list.last or 0) do Show(list[i],false) end
+                    list.last=list.n
+                end
+                fx.ArcadeShown=shown
+            end
+        end
         -- Stardust
         do
             local env={Fall=false,Rate=80,Speed=100,Color=Color3.fromRGB(225,240,255)}
@@ -6171,6 +6689,7 @@ local function Render()
     parry.Ring.Visible=false
     local sample=tick()
     frame.Ready=false
+    if world.VeilAim.Turn then guard.Try("VeilCamera",world.VeilAim.Steer,sample) end
     guard.Try("CameraUpdate",UpdateCamera,sample)
     if not frame.Ready then
         guard.Try("CameraRetry",UpdateCamera,sample)
@@ -6214,6 +6733,7 @@ local function Render()
     options.ESP.ClearLights()
     guard.Try("ESP badges",options.ESP.Finish)
     guard.Try("Bind notice",options.Fun.Notice,tick())
+    guard.Try("Generator games",options.Fun.Arcade,tick())
     guard.Try("Weather",options.Fun.Weather,tick())
     guard.Try("Character effects",options.Fun.Draw,tick())
     world.VeilAim.Path.Finish()
@@ -6330,7 +6850,8 @@ AddJob("Main", false, function()
                 continue
             end
             UpdateTracker(trackers.Generators, map, now)
-            if options.bGeneratorESP or (options.bInfoHud and world.InRound()) then UpdateGenerators(tick()) end
+            if options.bGeneratorESP or (options.bInfoHud and world.InRound())
+                or (options.Fun.ArcadeEnabled and world.LocalTeam=="Survivors") then UpdateGenerators(tick()) end
             if trackers.Generators.Address ~= generatorFolder then
                 generatorFolder = trackers.Generators.Address
                 RestartWindows(tick())
@@ -6338,8 +6859,6 @@ AddJob("Main", false, function()
             if options.bPalletESP or options.bAutoPallet then
                 UpdateTracker(trackers.Pallets, map, now)
                 UpdatePallets(tick())
-            elseif options.bAutoParry then
-                UpdateTracker(trackers.Pallets, map, now)
             end
             if options.bZombieESP then UpdateZombiePositions() end
             if options.bGiftESP then gifts.Update(map, tick()) end
@@ -6632,7 +7151,7 @@ AddJob("Dagger aim", true, function()
         if not (options.bDaggerTrajectory or world.VeilAim.Enabled) or not isrbxactive() or not world.InRound()
             or (world.LocalTeam~="Killer" and not options.bDaggerTrajectory) then
             paused = true
-            world.VeilAim.MarkPoint,world.VeilAim.Locked=nil,nil
+            world.VeilAim.Release()
             Sleep(.12)
         else
             local active = UpdateDaggerAim(tick(), paused)
@@ -6859,10 +7378,11 @@ local function setupMovement()
                 side = 3 - side
                 keypress(key)
                 held = key
-                task.wait(.055)
+                task.wait(moonwalk.HoldMs / 1000)
                 keyrelease(key)
                 held = nil
-                task.wait(.005)
+                local gap = moonwalk.GapMs
+                if gap > 0 then task.wait(gap / 1000) end
             else
                 task.wait(1 / 60)
             end
@@ -6887,6 +7407,8 @@ window:bind("Auto crouch (against Abysswalker)",function(v)
 end)
 window:bind("Moonwalk", function(v) moonwalk.Enabled = v end)
 window:bind("Moonwalk bind", "vd_moonwalk_kb")
+window:bind("Moonwalk hold", function(v) moonwalk.HoldMs = math.clamp(v, 5, 100) end)
+window:bind("Moonwalk gap", function(v) moonwalk.GapMs = math.clamp(v, 0, 50) end)
 window:bind("Hide flashlight blind", function(v) world.Blind.Enabled = v end)
 window:bind("China hat",function(v) options.Fun.Hat=v end)
 window:bind("Trails",function(v) options.Fun.Ribbon=v end)
@@ -7264,8 +7786,9 @@ local function drawBadges(anonymous)
         end
     end
 end
-local function txt(a,b,s,c,z,size,bold)
+local function txt(a,b,s,c,z,size,bold,center)
     local d=obj("Text",c,z or 10)
+    d.Center=center==true
     d.Position,d.Text,d.Size=point(a,b),tostring(s),max(11,round((size or 16)*scale))
     d.Outline=false
     local f=Drawing.Fonts and (bold and Drawing.Fonts.SystemBold or Drawing.Fonts.System)
@@ -7285,6 +7808,8 @@ local pages={
     {"toggle","Auto crouch (against Abysswalker)",false},
     {"toggle","Moonwalk",false},
     {"keybind","Moonwalk bind",5},
+    {"slider","Moonwalk hold",30,5,100,1},
+    {"slider","Moonwalk gap",5,0,50,1},
     {"toggle","Hide flashlight blind",false},
 },{"React parry",
     {"toggle","React parry",false},
@@ -7394,6 +7919,9 @@ local tabs={
             {"toggle","Parry particles",true},
             {"dropdown","Parry burst","Sparks",{"Nova","Sparks","Shards","Sakura","Fireflies","Ripple","Sigil","Lotus","Solar"}},
             {"button","Preview burst"}},
+        {"Generator games",
+            {"toggle","Mini-games",false},
+            {"dropdown","Mini-game","Random",{"Random","Neon Hop","Lane Rush","Stack"}}},
         {"Shared settings",
             {"slider","Effect duration",0,0,5,.05},
             {"slider","Effect transparency",-1,-1,100,1}},
@@ -7404,6 +7932,8 @@ if type(beep)=="function" or (type(writefile)=="function" and (type(playsound)==
     table.insert(tabs[4][1],#tabs[4][1],{"toggle","Parry sound",true})
 end
 local short={
+    ["Mini-games"]="Enabled",
+    ["Mini-game"]="Game",
     ["Falling particles"]="Stardust",
     ["Survivor style"]="Style",
     ["Parry notification"]="Enabled",
@@ -7425,6 +7955,8 @@ local short={
     ["Highlight render distance"]="Distance",
     ["Cure zombie skeleton ESP"]="Cure zombies",
     ["Moonwalk bind"]="Key",
+    ["Moonwalk hold"]="Hold (ms)",
+    ["Moonwalk gap"]="Pause (ms)",
     ["Pallet ESP"]="Pallets",
     ["Window ESP"]="Windows",
     ["Gift ESP"]="Gifts",
@@ -7555,6 +8087,12 @@ local function loadConfig()
         values["Settings.Anonymous mode"]="true"
     end
     values["Settings.Startup logo"]=values["Settings.Startup logo"] or values["Settings.Startup animation"]
+    -- Older profiles used Off in the game selector instead of a separate switch.
+    local previousGame=values["Fun.Mini-game"]
+    if values["Fun.Mini-games"]==nil and previousGame then
+        values["Fun.Mini-games"]=tostring(previousGame=="Neon Hop" or previousGame=="Lane Rush" or previousGame=="Stack")
+    end
+    if previousGame=="Off" then values["Fun.Mini-game"]="Random" end
     if values["Fun.Parry burst"]=="Off" then
         values["Fun.Parry particles"]=values["Fun.Parry particles"] or "false"
         values["Fun.Parry burst"]="Sparks"
@@ -7705,7 +8243,7 @@ function district:destroy()
 end
 function district:sync()
     if self.blockKey and not iskeypressed(self.blockKey) then self.blockKey=nil end
-    self.Listening=waiting~=nil or focus or self.blockKey~=nil
+    self.Listening=waiting~=nil or focus or cfg.number~=nil or self.blockKey~=nil
     for _,binding in ipairs(self.bindings) do
         local r=binding.row
         local v=r[3]
@@ -7953,17 +8491,52 @@ function cfg.undoReset()
     cfg.pending=true
     positionWindow()
 end
+-- A click seeks on the rail. Drag from that value in physical pixels so
+-- even a rail shorter than its number of steps can reach every setting.
+function cfg.sliderDrag(r,x)
+    local count=round((r[5]-r[4])/r[6])
+    local pitch=max(1,77*scale/count)
+    local anchor,index
+    return function(a)
+        local px=round(a*scale)
+        if not anchor then
+            anchor=px
+            index=round((r[3]-r[4])/r[6])
+            local knob=x+151+round(77*index/count)
+            if math.abs(a-knob)>5 then
+                index=round(limit((a-x-151)/77)*count)
+                if r==glass and a>=x+226 then index=count end
+            end
+        end
+        local pos=index+round((px-anchor)/pitch)
+        if pos<0 or pos>count then
+            pos=limit(pos,count)
+            index,anchor=pos,px
+        end
+        r[3]=min(r[5],r[4]+pos*r[6])
+    end
+end
+
+function cfg.finishNumber(apply)
+    local edit=cfg.number
+    if not edit then return end
+    local n=apply and tonumber(edit.text)
+    if n then
+        local r=edit.row
+        restoreValue(r,tostring(math.clamp(n,r[4],r[5])))
+        cfg.pending=true
+    end
+    cfg.number=nil
+    dirty=true
+end
+
 local function control(r,x,y)
     local kind,name,v=r[1],short[r[2]] or r[2],r[3]
     local hot=area(x,y-17,228,35,function()
         cfg.selected=nil
         if kind=="toggle" then r[3]=not v
         elseif kind=="slider" then
-            return function(a)
-                local t=limit((a-x-151)/77)
-                if r==glass and a>=x+226 then t=1 end
-                r[3]=min(r[5],r[4]+round(t*(r[5]-r[4])/r[6])*r[6])
-            end
+            return cfg.sliderDrag(r,x)
         elseif kind=="keybind" then waiting=r cfg.keyError=nil
         elseif kind=="dropdown" then popup={r,x,y}
         elseif kind=="color" then
@@ -8001,7 +8574,24 @@ local function control(r,x,y)
         elseif r[2]=="Effect transparency" then
             str=v<0 and "Auto" or str.."%"
         elseif r==glass then str=str.."%" end
-        txt(x+138-8*#str,y-9,str,189,10,15)
+        local edit=cfg.number and cfg.number.row==r and cfg.number
+        local w=max(32,8*#str+6)
+        if edit then
+            local width=max(46,8*#edit.text+20)
+            local left=x+142-width
+            area(left,y-14,width,28,function() end)
+            targets[#targets].editor=true
+            -- Match the keybind field without stretching its rounded corners.
+            local pw,ph=round(width*scale),round(28*scale)
+            local px,py=round(left*scale),round(y*scale)-floor(ph/2)
+            rounded(px,py,pw,ph,50,6,5)
+            rounded(px+1,py+1,pw-2,ph-2,23,7,4)
+            txt(left+10,y-9,edit.text.."|",209,10,15)
+        else
+            local left=x+142-w
+            local over=area(left,y-12,w,24,function() cfg.beginNumber(r) end)
+            txt(left+w*.5,y,str,over and 255 or 189,10,15,false,true)
+        end
         box(x+151,y-1,77,2,86,7)
         local kx=x+151+round(77*(v-r[4])/(r[5]-r[4]))
         if not sprite("knob",kx-5,y-5,11,11,8) then capsule(kx,y,5,0,250,18,8) end
@@ -8092,7 +8682,7 @@ do
             {card("Automatic actions",{"Auto skill check","Auto drop pallet on killer","Auto crouch (against Abysswalker)"}),
              card("Fast vault",{"Always fast vault","Approach angle","Scan for always fast vault"},"Scan as a survivor during a round.")},
             {card("React parry",{"React parry","Visualize react parry","Parry bind","Range (studs)","Killer prediction (s)","Humanize (max ms)"}),
-             card("Moonwalk",{"Moonwalk","Moonwalk bind"})}},
+             card("Moonwalk",{"Moonwalk","Moonwalk bind","Moonwalk hold","Moonwalk gap"})}},
         {title="Killer",icon=1,
             {card("Veil",{"Veil aimbot","Aimbot key (hold)","Aimbot FOV (degrees)","Spear trajectory"},"Hold the aim key to track a target.")},
             {card("Chase",{"Chase marker","Hide flashlight blind"},"Marker follows one survivor.")}},
@@ -8110,7 +8700,8 @@ do
             {card("Parry notification",{"Parry notification","Parry effect","Parry sound","Preview effect"}),
              card("Parry particles",{"Parry particles","Parry burst","Preview burst"})},
             {card("Character",{"Catboy","Fire hands","China hat","Trails"}),
-             card("Effect settings",{"Effect duration","Effect transparency"})}},
+             card("Effect settings",{"Effect duration","Effect transparency"}),
+             card("Generator games",{"Mini-games","Mini-game"},"Play during repairs with A, D or F.")}},
         {title="Settings",icon=5,
             {card("Interface",{"Transparency","Smoke effect","Anonymous mode","Startup logo"}),
              card("Camera",{"FOV changer","Camera FOV"})},
@@ -8157,7 +8748,7 @@ do
     needs("Survivor ESP",{"Survivor style"})
     needs("React parry",{"Parry bind","Visualize react parry","Range (studs)","Killer prediction (s)","Humanize (max ms)"})
     needs("Always fast vault",{"Approach angle","Scan for always fast vault"})
-    needs("Moonwalk",{"Moonwalk bind"})
+    needs("Moonwalk",{"Moonwalk bind","Moonwalk hold","Moonwalk gap"})
     needs("Veil aimbot",{"Aimbot key (hold)","Aimbot FOV (degrees)"})
     needs("Show items",{"Dagger only","Pistol only"})
     needs("Generator ESP",{"Kicked generator color","Generator","Completed generator"})
@@ -8180,12 +8771,13 @@ do
     needs("Falling particles",{"Weather color","Particle count","Fall speed"})
     needs("FOV changer",{"Camera FOV"})
     needs("Parry notification",{"Parry effect","Preview effect","Parry sound"})
+    needs("Mini-games",{"Mini-game"})
     needs("Parry particles",{"Parry burst","Preview burst"})
     rules["Effect duration"]=function()
         if not rows["Parry notification"][3] and not rows["Parry particles"][3] then return "Parry notification" end
     end
     rules["Effect transparency"]=rules["Effect duration"]
-    cfg.hintFor={["Fast vault"]="Always fast vault",Veil="Veil aimbot",Chase="Chase marker",
+    cfg.hintFor={["Generator games"]="Mini-games",["Fast vault"]="Always fast vault",Veil="Veil aimbot",Chase="Chase marker",
         ["HUD & items"]="Show items",["Map objects"]="ESP style"}
     cfg.byName={}
     for _,item in ipairs(cfg.index) do cfg.byName[item.row[2]]=item end
@@ -8396,6 +8988,40 @@ local function pressed(k)
     held[k]=now
     return fresh
 end
+-- Keep number entry independent of search and keybind capture.
+do
+    local tokens={[8]="erase",[13]="enter",[189]="-",[109]="-",[188]=".",[190]=".",[110]="."}
+    for i=0,9 do
+        tokens[48+i]=tostring(i)
+        tokens[96+i]=tostring(i)
+    end
+    function cfg.beginNumber(r)
+        cfg.number={row=r,text=tostring(r[3])}
+        for k in pairs(tokens) do held[k]=iskeypressed(k) end
+        dirty=true
+    end
+    function cfg.readNumber()
+        local e=cfg.number
+        local accept=false
+        for k,token in pairs(tokens) do
+            if pressed(k) then
+                local s=e.text
+                if token=="enter" then accept=true
+                elseif token=="erase" then e.text=s:sub(1,-2)
+                elseif token=="-" then
+                    if e.row[4]<0 and s=="" then e.text="-" end
+                elseif token=="." then
+                    if e.row[6]<1 and not s:find(".",1,true) then
+                        e.text=(s=="" and "0" or s).."."
+                    end
+                elseif #s<7 then e.text=s..token end
+                dirty=true
+            end
+        end
+        if accept then cfg.finishNumber(true) end
+    end
+end
+
 -- Save offsets only once at drag start. Movement updates only coordinates.
 local moving=false
 local function startDrag(mx,my)
@@ -8484,6 +9110,7 @@ local function run()
         local active=true
         if isrbxactive then active=isrbxactive() end
         if not active and hadFocus then
+            cfg.finishNumber(false)
             popup,waiting,focus,drag=nil,nil,false,nil
             cfg.confirmReset=nil
             dirty=true
@@ -8496,7 +9123,7 @@ local function run()
             down=leftPressed()
         end
         hadFocus=active
-        local allow=active and not waiting and not focus and not district.blockKey
+        local allow=active and not waiting and not focus and not cfg.number and not district.blockKey
         if allow and pressed(keyCode(hotkeys[2][3])) then return false end
         district:pollParryBind(active and allow and not popup)
         if district.running and not district.running() then return false end
@@ -8507,12 +9134,13 @@ local function run()
             visible=district.Visible dirty=true drag=nil waiting=nil focus=false
         end
         local toggleKey=keyCode(hotkeys[1][3])
-        local menuInSearch=focus and active and not waiting and toggleKey>=112 and toggleKey<=135
+        local menuInSearch=(focus or cfg.number) and active and not waiting and toggleKey>=112 and toggleKey<=135
         if (allow or menuInSearch) and pressed(toggleKey) then
             cfg.confirmReset=nil
             visible=not visible district.Visible=visible dirty=true drag=nil waiting=nil focus=false
         end
         if wasVisible~=visible then
+            cfg.finishNumber(false)
             popup=nil moving=false cfg.keyError=nil
             hover=0
         end
@@ -8583,9 +9211,12 @@ local function run()
         if visible and active and not cfg.intro then
             local a,b=(mouse.X-X)/scale,(mouse.Y-Y)/scale
             if pressed(27) then
-                popup=nil waiting=nil focus=false query="" cfg.confirmReset=nil cfg.selected=nil dirty=true
+                if cfg.number then cfg.finishNumber(false)
+                else popup=nil waiting=nil focus=false query="" cfg.confirmReset=nil cfg.selected=nil dirty=true end
             end
-            if active and (waiting or focus) then
+            if cfg.number then
+                cfg.readNumber()
+            elseif active and (waiting or focus) then
                 for k=2,254 do
                     local textKey=k==8 or k==13 or k==32 or (k>=48 and k<=57) or (k>=65 and k<=90)
                     if k~=27 and (waiting or textKey) and pressed(k) then
@@ -8610,6 +9241,7 @@ local function run()
             end
             if hover~=hit then hover=hit if not drag and popup~="color" then dirty=true end end
             if click and not down then
+                if hit==0 or not targets[hit].editor then cfg.finishNumber(true) end
                 waiting=nil focus=false dirty=true
                 if hit==0 or targets[hit].owner~=cfg.confirmReset then cfg.confirmReset=nil end
                 if hit>0 then drag=targets[hit][5]()
